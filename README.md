@@ -4,7 +4,7 @@ Real-time waveform visualizer for the Commodore 64, driven by a Mac or Linux mac
 
 ```
 +------------------------------------------------------+
-|  sidviz_u64  v2.0.4  build 2026-11-19                |
+|  sidviz_u64  v2.0.5  build 2026-11-19                |
 +------------------------------------------------------+
 |  File: Commando.sid                                  |
 |  Title        Commando                               |
@@ -368,16 +368,20 @@ blended audio visualizer, and takes `--replace-audio` (a .sid or audio file; the
 until it ends). A 16 MB REU holds about 2 min 20 s at 16:9 and 12.5 fps with sound.
 
 `--play-reu` sends it to the Ultimate and starts the player (after `--save-reu`, or with a .reu
-file). It turns the Ultimate's REU on at 16 MB itself, for that session only (its saved
-settings are unchanged). Ultimate Audio videos also need Ultimate Audio on. sidviz uploads the
-.reu by FTP to `/SD/viz/` under a new name each time, deleting the ones it put there before
-(`--reu-folder` for another place; the folder is made if it isn't there) and points the Ultimate's REU preload at it, so the Ultimate loads it into the REU itself
-when the C64 resets; then it puts the preload settings back and compares the start, middle and end
-of the REU with the video (an older video still in the REU is sent again the slow way). A small loader (`reuload.asm`)
-checks the REU and starts the player. For the video, sidviz also takes out a cartridge (it would
-stop the REU) and maps Ultimate Audio for an Ultimate Audio video, for that session only.
-Without the preload setting, the loader copies the video
-into the REU through the REST API instead (much slower).
+file), in one of two ways (`--reu-send`):
+
+- `sd` (the default, fast): the .reu goes by FTP to `/SD/viz/` (`--reu-folder` for another place;
+  the folder is made if it isn't there), then a small loader (`reuload.asm`) asks the Ultimate,
+  through its command interface, to load it into the REU itself. It's deleted from the SD card
+  afterwards, unless `--reu-keep`.
+- `direct` (slower, nothing on the SD card): the loader copies the video into the REU a block at a
+  time, through the C64's memory.
+
+Either way sidviz then compares 32 KB at the start, the middle and the end of the REU with the
+video, so an older one can't play instead, and starts the player. For the video it sets, for that
+session only (the Ultimate's saved settings are unchanged): the REU on at 16 MB, no cartridge (it
+would stop the REU), the command interface on, and Ultimate Audio mapped for an Ultimate Audio
+video.
 
 **The song's details.** A scroller can be drawn into the pictures: `--reu-text` (twice for two
 rows; `song` takes the title, artist or author, album and year from the .sid or the audio file's
@@ -385,7 +389,8 @@ tags, or the video's title), over the video or on a black strip of its own
 (`--reu-scroll overlay|strip`; the video shrinks to make room), at the top or bottom
 (`--reu-scroll-at`), normal or double size (`--reu-scroll-size 1|2`), in a C64 colour, rainbow,
 moving rainbow bands or cycling colours (`--reu-scroll-color 0-15|rainbow|bands|cycle`), with a
-shadow colour or none (`--reu-scroll-shadow 0-15|off`), slow, medium or fast
+shadow colour, `auto` (each spot's darkest video colour, so the video keeps more of its colours)
+or none (`--reu-scroll-shadow 0-15|auto|off`), slow, medium or fast
 (`--reu-scroll-speed`). A row that fits stays still in the middle; a longer one scrolls.
 `--reu-info` (repeat for more lines; `song` for the song's details) fills the player's info
 screen, which it shows before the video until a key is pressed on the C64.
@@ -393,7 +398,8 @@ screen, which it shows before the video until a key is pressed on the C64.
 **The C64U's lights.** With `--play-reu --reu-leds`, the case strip and keyboard lights flash with
 the video's sound while it plays, for a video with Ultimate Audio sound (`--reu-sound ua`). The
 lights follow the SID at $D400, so sidviz drives a silent fake SID there (in SID music mode), then
-puts the settings back at the end (nothing is saved to flash). With SID sound the player uses
+puts the settings back at the end (nothing is saved to flash). The player loops the video, and the
+lights loop with it until you stop sidviz. With SID sound the player uses
 $D400 itself, so the lights can't follow it.
 
 ```bash

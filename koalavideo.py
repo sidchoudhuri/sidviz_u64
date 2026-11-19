@@ -144,7 +144,8 @@ def build(klas, shape, speed, samples=None, model="6581", border=0, info=None):
 _FONT_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,!?-:;\'"()/&+*#=_@[]<>%$'
 _FONT_BITS = [0xadf6d,0x1add6e,0xe4923,0x1adb6e,0x1e4d27,0x1e4d24,0xe4b6b,0x16df6d,0x1d2497,0x4926a,0x16e9ad,0x124927,0x17fb6d,0x1adb6d,0xadb6a,0x1add24,0xadb51,0x1add6d,0xe444e,0x1d2492,0x16db6f,0x16db52,0x16dbfd,0x16a4ad,0x16d492,0x1c9527,0x1edb6f,0xb2497,0x189527,0x18944e,0x16de49,0x1e4c4e,0xe4d6a,0x1c9492,0xad56a,0xad64e,0x00000,0x00002,0x00014,0x92482,0x189482,0x00e00,0x12090,0x12094,0x94000,0x168000,0x52491,0x112494,0x4a4a4,0xad56b,0x02e80,0x2aea8,0x17db7d,0x071c0,0x00007,0xaff23,0x1a4926,0xc924b,0x0a888,0x222a0,0x149525,0xbce7a]
 FONT = dict(zip(_FONT_CHARS, _FONT_BITS))
-RAINBOW = [2, 8, 7, 13, 3, 14, 4, 10]           # red, orange, yellow, light green, cyan, light blue, purple, pink
+RAINBOW = [2, 8, 7, 13, 3, 14, 4, 10]
+LUMA = [0, 8, 2, 6, 3, 5, 1, 7, 3, 1, 5, 2, 4, 7, 4, 6]   # how light each C64 colour is (0-8)           # red, orange, yellow, light green, cyan, light blue, purple, pink
 SCROLL_SPEEDS = {"slow": 16, "medium": 32, "fast": 64}   # Koala pixels a second (normal size)
 
 def _plain(text):
@@ -155,8 +156,10 @@ def _plain(text):
 class Scroller:
     """Song info drawn into each picture: 1 or 2 rows, over the video or on a black strip of its own
     (the video then shrinks to make room), at the top or bottom, normal or double size, in one colour,
-    rainbow bands (fixed or moving) or cycling colours, with or without a shadow. A row that fits
-    stays still in the middle; a longer one scrolls in from the right."""
+    rainbow bands (fixed or moving) or cycling colours, with or without a shadow. A shadow of
+    "auto" takes the darkest colour the video already has in each 4x8 cell, so it doesn't use up one
+    of the cell's colours. A row that fits stays still in the middle; a longer one scrolls in from
+    the right."""
     def __init__(self, lines, place="overlay", at="bottom", size=1, color=1, shadow=11,
                  speed="medium", fps=12.5):
         self.lines = [_plain(l).upper() for l in lines if l and _plain(l)][:2]
@@ -195,9 +198,17 @@ class Scroller:
         touches, the colours that cell has to keep (the text's first)."""
         must = {}
         y0 = 0 if self.top else h - self.height
+        auto = {}
+        if self.shadow == "auto":              # each cell's darkest video colour (11 on a strip)
+            for cy in range(y0 // 8, min(h, y0 + self.height + 8 + 7) // 8):
+                for cx in range(w // 4):
+                    cols = {q[(cy * 8 + r) * w + cx * 4 + c] for r in range(8) for c in range(4)
+                            if cy * 8 + r < h} if not self.strip else set()
+                    auto[cy * (w // 4) + cx] = min(cols, key=lambda c: (LUMA[c], c)) if cols else 11
         if self.strip:
             for y in range(y0, y0 + self.height):
                 q[y * w:(y + 1) * w] = bytes(w)
+        text_cols = set()
         for k, bm in enumerate(self.bitmaps):
             tw, top = len(bm[0]), y0 + k * self.lh
             if tw <= w:
@@ -215,8 +226,12 @@ class Scroller:
                 for r in range(self.lh):
                     if bm[r][c]:
                         text[(x, top + r)] = self._colour(x, i, k)
-                        if self.shadow is not None:
+                        if self.shadow == "auto":
+                            sx, sy = x + 1, top + r + 1
+                            shade[(sx, sy)] = auto.get((sy // 8) * (w // 4) + min(sx, w - 1) // 4, 11)
+                        elif self.shadow is not None:
                             shade[(x + 1, top + r + 1)] = self.shadow
+            text_cols.update(text.values())
             for layer in (shade, text):
                 for (x, y), col in layer.items():
                     if x < w and y < min(h, y0 + self.height if self.strip else h) and \
@@ -232,7 +247,7 @@ class Scroller:
                     if 0 not in keep:
                         keep.append(0)
         for keep in must.values():                         # text before shadow before black
-            keep.sort(key=lambda c: (c == 0, self.shadow is not None and c == self.shadow))
+            keep.sort(key=lambda c: 0 if c in text_cols else 2 if self.strip and c == 0 else 1)
         return must
 
 def song_lines(info, rows=1):

@@ -36,6 +36,7 @@ Usage:
 VERSION = "2.0.0"
 BUILD   = "2026-11-18"
 
+import base64
 import os, sys, time, subprocess, urllib.request, urllib.parse
 import argparse, threading, re, json, select as _select, struct, queue
 try:
@@ -1471,6 +1472,22 @@ def emit(event, **kw):
     with _emit_lock:
         sys.stdout.write("\n@viz " + json.dumps({"event": event, **kw}, default=str) + "\n")
         sys.stdout.flush()
+
+_charset_sent = [False]
+
+def emit_screen(screen_codes, colors):
+    """The PETSCII frame going into --save-petscii, for Viz to show (engine mode only)."""
+    if not ENGINE:
+        return
+    if not _charset_sent[0]:
+        if _C64_CHARGEN is not None and len(_C64_CHARGEN) >= 2048:
+            cs = bytes(_C64_CHARGEN[:2048])
+        else:
+            cs = b"".join(_C64_CHAR_FALLBACK.get(c, b"\x00" * 8) for c in range(256))
+        emit("charset", data=base64.b64encode(cs).decode(), palette=C64_PALETTE_RGB)
+        _charset_sent[0] = True
+    emit("screen", cols=WIDTH, sc=base64.b64encode(bytes(screen_codes)).decode(),
+         col=base64.b64encode(bytes(colors)).decode())
 
 def question_key(prompt):
     """A question's key: its wording up to the "?" (or "[" / ":"), lower case."""
@@ -3481,6 +3498,7 @@ def main():
                     # Assemble all 25 rows: row0 (black) + row1 (ticker) + rows2-7 + rows8-24
                     all_sc  = bytes([0x20] * WIDTH) + ticker_sc  + sc_top  + sc_bot
                     all_col = bytes([0]    * WIDTH) + ticker_col + col_top + col_bot
+                    emit_screen(all_sc, all_col)
                     try:
                         petscii_queue.put_nowait((all_sc, all_col))
                     except queue.Full:
@@ -4165,6 +4183,7 @@ def main():
                     ticker_col = bytes([13] * WIDTH)
                     all_sc  = bytes([0x20] * WIDTH) + ticker_sc  + sc_top  + sc_bot
                     all_col = bytes([0]    * WIDTH) + ticker_col + col_top + col_bot
+                    emit_screen(all_sc, all_col)
                     try:
                         petscii_queue.put_nowait((all_sc, all_col))
                     except queue.Full:

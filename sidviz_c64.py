@@ -3389,20 +3389,6 @@ def main():
                     blended_top = bytes(max(c, v) for c, v in zip(top_raw, vz_top)) if top_raw else b""
                     blended_bot = bytes(max(c, v) for c, v in zip(bot_raw, vz_bot))
 
-                    # Per-pixel color: camera color when cam wins, viz color when viz wins
-                    cam_cmode = state["cam_color"]
-                    viz_cmode = state["viz_color"]
-                    if cam_ext_rows:
-                        color_top = bytearray(cam_ext_rows * WIDTH)
-                        for i in range(cam_ext_rows * WIDTH):
-                            col_x = i % WIDTH
-                            cp, vp = top_raw[i], vz_top[i]
-                            if cp >= vp:
-                                color_top[i] = _pixel_color(cp, CHARS_CAMERA, cam_cmode, col_x,
-                                                            _cam_wlut, _cam_flut, RAINBOW_TAB)
-                            else:
-                                color_top[i] = _pixel_color(vp, _viz_chars, viz_cmode, col_x,
-                                                            _viz_wlut, _viz_flut, RAINBOW_TAB)
                 else:
                     blended_top = top_raw
                     blended_bot = bot_raw
@@ -4103,43 +4089,30 @@ def main():
                         vz_bot = last_viz_frame[cam_ext_rows * WIDTH:]
                     blended_top = bytes(max(c, v) for c, v in zip(top_raw, vz_top))
                     blended_bot = bytes(max(c, v) for c, v in zip(bot_raw, vz_bot))
-                    cam_cmode = state["cam_color"]
-                    viz_cmode = state["viz_color"]
-                    color_top = bytearray(cam_ext_rows * WIDTH)
-                    for i in range(cam_ext_rows * WIDTH):
-                        col_x = i % WIDTH
-                        cp, vp = top_raw[i], vz_top[i]
-                        if cp >= vp:
-                            color_top[i] = _pixel_color(cp, CHARS_CAMERA, cam_cmode, col_x,
-                                                        _cam_wlut, _cam_flut, RAINBOW_TAB)
-                        else:
-                            color_top[i] = _pixel_color(vp, _viz_chars, viz_cmode, col_x,
-                                                        _viz_wlut, _viz_flut, RAINBOW_TAB)
-                    color_bot = bytearray(HEIGHT * WIDTH)
-                    for i in range(HEIGHT * WIDTH):
-                        col_x = i % WIDTH
-                        cp, vp = bot_raw[i], vz_bot[i]
-                        if cp >= vp:
-                            color_bot[i] = _pixel_color(cp, CHARS_CAMERA, cam_cmode, col_x,
-                                                        _cam_wlut, _cam_flut, RAINBOW_TAB)
-                        else:
-                            color_bot[i] = _pixel_color(vp, _viz_chars, viz_cmode, col_x,
-                                                        _viz_wlut, _viz_flut, RAINBOW_TAB)
                 else:
                     blended_top = top_raw
                     blended_bot = bot_raw
 
-                bot_screen = bytes(pixel_to_char(p, CHARS_CAMERA) for p in blended_bot)
+                _full = blended_top + blended_bot
+                _dith = dither_frame(_full, WIDTH, cam_height)
+                top_screen = _dith[:cam_ext_rows * WIDTH]
+                bot_screen  = _dith[cam_ext_rows * WIDTH:]
+
                 write_mem(FRAME_BUF, bot_screen)
                 write_byte(FRAME_FLAG, 1)
-
-                top_screen = bytes(pixel_to_char(p, CHARS_CAMERA) for p in blended_top)
                 write_mem(_cam_ext_scr, top_screen)
-                if viz_ffmpeg_proc:
-                    write_mem(_cam_ext_col, color_top)
-                    write_mem(WAVE_COL_ADDR, color_bot)
+
+                _cmode = state["cam_color"]
+                if _cmode == 0:
+                    color_top = bytes(RAINBOW_TAB[i % WIDTH] for i in range(cam_ext_rows * WIDTH))
+                    color_bot = bytes(RAINBOW_TAB[i % WIDTH] for i in range(HEIGHT * WIDTH))
                 else:
-                    write_mem(_cam_ext_col, _top_colors(state["cam_color"], top_screen))
+                    _lut, _dflt = (_cam_wlut, 1) if _cmode == 1 else (_cam_flut, 8)
+                    color_top = bytes(_lut.get(c, _dflt) for c in top_screen)
+                    color_bot = bytes(_lut.get(c, _dflt) for c in bot_screen)
+                write_mem(_cam_ext_col, color_top)
+                if viz_ffmpeg_proc:
+                    write_mem(WAVE_COL_ADDR, color_bot)
 
                 if petscii_queue is not None:
                     sc_top = top_screen

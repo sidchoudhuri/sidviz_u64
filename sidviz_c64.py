@@ -246,6 +246,7 @@ CHARS_HIST = [t[0] for t in CHARS_HIST_DEF]
 CHARS_CAMERA = [t[0] for t in CHARS_CAMERA_DEF]
 SID_EXTS     = {".sid"}
 U64          = ""
+NO_C64       = False   # --save-petscii without an Ultimate: every U64 call is skipped
 FPS          = 10
 VIZ_MODE     = "showwaves"
 VIZ_ORDER    = ["none", "showwaves", "showfreqs", "avectorscope", "showspectrum", "ahistogram"]
@@ -279,6 +280,8 @@ def parse_args():
     p.add_argument("--save",     metavar="FILE.mp3",     help="Save YouTube stream to MP3 (YouTube mode only)")
     p.add_argument("--save-petscii", metavar="FILE.mp4",
                    help="Save the PETSCII rendering itself as an MP4 video (camera and video modes)")
+    p.add_argument("--no-c64", action="store_true",
+                   help="With --save-petscii: only render the PETSCII video, without the Ultimate")
     p.add_argument("--yt-search", metavar="QUERY",        help="Search YouTube by title/artist and choose a result")
     p.add_argument("--yt-max",   type=int, default=10,    help="Max YouTube search results (default 10)")
     p.add_argument("--cookies-from-browser", metavar="BROWSER",
@@ -714,6 +717,8 @@ def show_info_header(info, mode, filepath):
 # ---------------------------------------------------------------------------
 
 def u64_get(path):
+    if NO_C64:
+        return None
     try:
         with urllib.request.urlopen(f"{U64}/v1/{path}", timeout=TIMEOUT) as r:
             return r.read()
@@ -721,6 +726,8 @@ def u64_get(path):
         print(f"[!] GET {path} failed: {e}"); return None
 
 def u64_put(path, params=None):
+    if NO_C64:
+        return 200
     qs  = ("?" + urllib.parse.urlencode(params)) if params else ""
     url = f"{U64}/v1/{path}{qs}"
     req = urllib.request.Request(url, method="PUT")
@@ -764,6 +771,8 @@ def write_color_tables():
     write_mem(FIRE_CTABLE_ADDR,  fire)
 
 def ftp_upload(local_path, remote_name):
+    if NO_C64:
+        return True
     ip  = U64.replace("http://", "")
     url = f"ftp://{ip}/Temp/{remote_name}"
     r   = subprocess.run(
@@ -783,6 +792,20 @@ def smoke_test():
     if r:
         print(f"[*] U64 OK: {r.decode(errors='replace').strip()}"); return True
     print("[!] U64 not responding."); return False
+
+def u64_ready(save_petscii, c64_audio=False):
+    """Smoke test; with --save-petscii and local audio, offer to go on without the Ultimate."""
+    global NO_C64  # noqa: PLW0603
+    if not NO_C64:
+        if smoke_test():
+            return True
+        if not save_petscii or c64_audio:
+            return False
+        if input("Save the PETSCII video without the C64? [Y/n]: ").strip().lower() not in ("", "y", "yes"):
+            return False
+        NO_C64 = True
+    print("[*] No C64: rendering the PETSCII video only.")
+    return True
 
 def send_ticker(ticker_str):
     petscii = ascii_to_petscii(ticker_str)
@@ -807,6 +830,8 @@ REULOAD_PRG = bytes([0x01, 0x08, 0x0B, 0x08, 0xEA, 0x07, 0x9E, 0x32, 0x30, 0x36,
 
 def u64_post_mem(addr, data):
     """machine:writemem with the data as a binary attachment (one request for a whole block)."""
+    if NO_C64:
+        return True
     req = urllib.request.Request(f"{U64}/v1/machine:writemem?address={addr:X}", data=bytes(data),
                                  method="POST", headers={"Content-Type": "application/octet-stream"})
     try:
@@ -2667,7 +2692,7 @@ def bkgd_top(bk, top_screen, mode_col):
     return bytes(chars), bytes(cols)
 
 def main():
-    global U64, FPS, VIZ_MODE, VIZ_W, LEDS, _YTDLP_COOKIE_ARGS, ENGINE, ENGINE_ANSWERS  # noqa: PLW0603
+    global U64, NO_C64, FPS, VIZ_MODE, VIZ_W, LEDS, _YTDLP_COOKIE_ARGS, ENGINE, ENGINE_ANSWERS  # noqa: PLW0603
 
     def _kill_proc(p):
         if p is None:
@@ -2682,6 +2707,12 @@ def main():
             pass
 
     args = parse_args()
+
+    if args.no_c64:
+        if not args.save_petscii:
+            print("[!] --no-c64 needs --save-petscii (camera or video mode)"); sys.exit(1)
+        NO_C64 = True
+        args.c64audio, args.macaudio = False, True
 
     if args.camera and args.background:
         print("[!] --background is not used in camera mode; ignoring it.")
@@ -2917,17 +2948,18 @@ def main():
                     print("[*] Aborted.")
                     sys.exit(0)
 
-        if not smoke_test(): sys.exit(1)
+        if not u64_ready(args.save_petscii, c64_audio): sys.exit(1)
 
-        print("[*] Rebooting C64...")
-        u64_put("machine:reboot")
-        time.sleep(4.0)
+        if not NO_C64:
+            print("[*] Rebooting C64...")
+            u64_put("machine:reboot")
+            time.sleep(4.0)
 
-        print(f"[*] Uploading {PRG_REMOTE}...")
-        if not ftp_upload(PRG_LOCAL, PRG_REMOTE): sys.exit(1)
+            print(f"[*] Uploading {PRG_REMOTE}...")
+            if not ftp_upload(PRG_LOCAL, PRG_REMOTE): sys.exit(1)
 
-        print(f"[*] Running {PRG_REMOTE}...")
-        if not run_prg_from_temp(PRG_REMOTE): sys.exit(1)
+            print(f"[*] Running {PRG_REMOTE}...")
+            if not run_prg_from_temp(PRG_REMOTE): sys.exit(1)
 
         if c64_audio:
             print("[*] Signalling C64 audio mode to PRG ($C002=1)...")
@@ -3598,7 +3630,7 @@ def main():
                         print("[!] SID driver bytes rendered as PETSCII artifacts.")
                         if input("Continue anyway? [y/N]: ").strip().lower() != "y":
                             print("[*] Aborted."); sys.exit(0)
-            else:
+            elif not NO_C64:
                 # C64U LEDs: asked for anything that isn't a .sid
                 ans = input("Flash the C64U's LEDs with the music? [y/N]: ").strip().lower()
                 LEDS = ans in ("y", "yes")
@@ -3689,14 +3721,15 @@ def main():
             ticker_str = f"{src_label}   *   SIDVIZ U64 V{VERSION}        "
 
         # --- Reboot + upload PRG ---
-        if not smoke_test(): sys.exit(1)
-        print("[*] Rebooting C64...")
-        u64_put("machine:reboot")
-        time.sleep(4.0)
-        print(f"[*] Uploading {PRG_REMOTE}...")
-        if not ftp_upload(PRG_LOCAL, PRG_REMOTE): sys.exit(1)
-        print(f"[*] Running {PRG_REMOTE}...")
-        if not run_prg_from_temp(PRG_REMOTE): sys.exit(1)
+        if not u64_ready(args.save_petscii, ra_c64): sys.exit(1)
+        if not NO_C64:
+            print("[*] Rebooting C64...")
+            u64_put("machine:reboot")
+            time.sleep(4.0)
+            print(f"[*] Uploading {PRG_REMOTE}...")
+            if not ftp_upload(PRG_LOCAL, PRG_REMOTE): sys.exit(1)
+            print(f"[*] Running {PRG_REMOTE}...")
+            if not run_prg_from_temp(PRG_REMOTE): sys.exit(1)
         if ra_c64:
             print("[*] Signalling C64 audio mode to PRG ($C002=1)...")
             write_byte(C64_AUDIO_FLAG, 1)
@@ -4338,6 +4371,8 @@ def main():
                 print("[*] Aborted.")
                 sys.exit(0)
 
+    if NO_C64:
+        print("[!] --no-c64 works in camera and video modes only"); sys.exit(1)
     if not smoke_test(): sys.exit(1)
 
     print("[*] Rebooting C64...")

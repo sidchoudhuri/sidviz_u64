@@ -4,7 +4,7 @@ sidviz_u64.py -- SID/audio waveform + live camera visualizer -> C64 via U64 API
 Experimental fork: plays SID audio on real C64 hardware via PSID player.
 Camera mode: streams webcam footage as PETSCII character art on the C64 screen.
 
-version 2.0.0 (2026-11-18)
+version 2.0.5 (2026-11-19)
 
 Memory protocol:
   $C000     = frame flag  (Python writes 1, ASM clears to 0)
@@ -33,8 +33,8 @@ Usage:
   2. Run: python3 sidviz_u64.py [file]
 """
 
-VERSION = "2.0.0"
-BUILD   = "2026-11-18"
+VERSION = "2.0.5"
+BUILD   = "2026-11-19"
 
 import base64
 import os, sys, time, subprocess, urllib.request, urllib.parse
@@ -334,6 +334,27 @@ def parse_args():
     p.add_argument("--reu-dither",   choices=["bayer", "none", "diffusion"], help="REU video: dithering")
     p.add_argument("--reu-viz",      choices=["showwaves", "showfreqs", "avectorscope", "showspectrum", "ahistogram"],
                    help="REU video: blend an audio visualizer into the picture")
+    p.add_argument("--reu-text",     action="append", metavar="TEXT",
+                   help="REU video: a scroller row (twice for 2 rows); \"song\" = the song's details")
+    p.add_argument("--reu-scroll",   choices=["overlay", "strip"], help="REU scroller: over the video, or on a black strip")
+    p.add_argument("--reu-scroll-at", choices=["top", "bottom"], help="REU scroller: top or bottom (default bottom)")
+    p.add_argument("--reu-scroll-size", type=int, choices=[1, 2], help="REU scroller: 1=normal, 2=double size")
+    p.add_argument("--reu-scroll-color", metavar="0-15|rainbow|bands|cycle",
+                   help="REU scroller: a C64 colour, rainbow (fixed), bands (moving rainbow) or cycle (default 1)")
+    p.add_argument("--reu-scroll-shadow", metavar="0-15|auto|off",
+                   help="REU scroller: shadow colour, auto (each cell's darkest video colour), or off (default 11)")
+    p.add_argument("--reu-scroll-speed", choices=["slow", "medium", "fast"], help="REU scroller: speed (default medium)")
+    p.add_argument("--reu-info",     action="append", metavar="TEXT",
+                   help="REU video: an info screen line (repeat; \"song\" = the song's details), shown before the video")
+    p.add_argument("--reu-send",     choices=["sd", "direct"],
+                   help="--play-reu: sd = by FTP to the SD card, then the Ultimate loads it (fast; default); "
+                        "direct = straight into the REU through the C64 (slower, nothing on the SD card)")
+    p.add_argument("--reu-keep",     action="store_true",
+                   help="--reu-send sd: keep the .reu on the SD card afterwards (deleted otherwise)")
+    p.add_argument("--reu-folder",   metavar="PATH",
+                   help="Where --reu-send sd puts the .reu on the Ultimate (default /SD/viz)")
+    p.add_argument("--reu-leds",     action="store_true",
+                   help="With --play-reu: the C64U's lights follow the video's sound (Ultimate Audio videos)")
     p.add_argument("--save-d64",     metavar="FILE.d64",
                    help="Save SID + pre-rendered frames to a bootable D64 disk image")
     p.add_argument("--d64-fps",      type=int, default=10,
@@ -826,12 +847,12 @@ def send_ticker(ticker_str):
 
 import tempfile
 
-KV_PLAYER   = "koalavideo.prg"
+KV_PLAYER   = "koalavideo-reu-play.prg"   # daddlerTL's player, started so it plays the REU (no file browser)
 REU_MBOX    = 0x02A7          # reuload.asm's mailbox: command, REU address (3), length (2)
 REU_BUFFER  = 0x2000
 REU_BLOCK   = 0x8000
 # reuload.asm, assembled (64tass -a -B): copies blocks from $2000 into the REU, then starts the player
-REULOAD_PRG = bytes([0x01, 0x08, 0x0B, 0x08, 0xEA, 0x07, 0x9E, 0x32, 0x30, 0x36, 0x31, 0x00, 0x00, 0x00, 0xA2, 0x64, 0xBD, 0x1B, 0x08, 0x9D, 0x40, 0x03, 0xCA, 0x10, 0xF7, 0x4C, 0x40, 0x03, 0x78, 0xA9, 0x00, 0x8D, 0xA7, 0x02, 0x8D, 0x20, 0xD0, 0xAD, 0xA7, 0x02, 0xF0, 0xFB, 0xC9, 0x03, 0xF0, 0x47, 0xA9, 0x00, 0x8D, 0x02, 0xDF, 0xA9, 0x20, 0x8D, 0x03, 0xDF, 0xAD, 0xA8, 0x02, 0x8D, 0x04, 0xDF, 0xAD, 0xA9, 0x02, 0x8D, 0x05, 0xDF, 0xAD, 0xAA, 0x02, 0x8D, 0x06, 0xDF, 0xAD, 0xAB, 0x02, 0x8D, 0x07, 0xDF, 0xAD, 0xAC, 0x02, 0x8D, 0x08, 0xDF, 0xA9, 0x00, 0x8D, 0x0A, 0xDF, 0xAD, 0xA7, 0x02, 0xC9, 0x02, 0xF0, 0x04, 0xA9, 0x90, 0xD0, 0x02, 0xA9, 0x91, 0x8D, 0x01, 0xDF, 0xEE, 0x20, 0xD0, 0xA9, 0x00, 0x8D, 0xA7, 0x02, 0xF0, 0xB0, 0xA9, 0x00, 0x8D, 0xA7, 0x02, 0x58, 0x20, 0x0E, 0x08, 0x4C, 0x7B, 0xE3])
+REULOAD_PRG = bytes([0x01, 0x08, 0x0B, 0x08, 0xEA, 0x07, 0x9E, 0x32, 0x30, 0x36, 0x31, 0x00, 0x00, 0x00, 0xA2, 0x74, 0xBD, 0x28, 0x08, 0x9D, 0x40, 0x03, 0xCA, 0x10, 0xF7, 0xA2, 0x00, 0xBD, 0x9D, 0x08, 0x9D, 0x00, 0xC0, 0xE8, 0xE0, 0x87, 0xD0, 0xF5, 0x4C, 0x40, 0x03, 0x78, 0xA9, 0x00, 0x8D, 0xA7, 0x02, 0x8D, 0x20, 0xD0, 0xAD, 0xA7, 0x02, 0xF0, 0xFB, 0xC9, 0x03, 0xF0, 0x55, 0xC9, 0x04, 0xD0, 0x0A, 0x20, 0x00, 0xC0, 0xA9, 0x00, 0x8D, 0xA7, 0x02, 0xF0, 0xE9, 0xA9, 0x00, 0x8D, 0x02, 0xDF, 0xA9, 0x20, 0x8D, 0x03, 0xDF, 0xAD, 0xA8, 0x02, 0x8D, 0x04, 0xDF, 0xAD, 0xA9, 0x02, 0x8D, 0x05, 0xDF, 0xAD, 0xAA, 0x02, 0x8D, 0x06, 0xDF, 0xAD, 0xAB, 0x02, 0x8D, 0x07, 0xDF, 0xAD, 0xAC, 0x02, 0x8D, 0x08, 0xDF, 0xA9, 0x00, 0x8D, 0x0A, 0xDF, 0xAD, 0xA7, 0x02, 0xC9, 0x02, 0xF0, 0x04, 0xA9, 0x90, 0xD0, 0x02, 0xA9, 0x91, 0x8D, 0x01, 0xDF, 0xEE, 0x20, 0xD0, 0xA9, 0x00, 0x8D, 0xA7, 0x02, 0xF0, 0xA2, 0xA9, 0x00, 0x8D, 0xA7, 0x02, 0x85, 0xF0, 0x58, 0x20, 0x0E, 0x08, 0x4C, 0x7B, 0xE3, 0xAD, 0x1C, 0xDF, 0x29, 0x30, 0xF0, 0x0C, 0xA9, 0x04, 0x8D, 0x1C, 0xDF, 0xAD, 0x1C, 0xDF, 0x29, 0x30, 0xD0, 0xF9, 0xA2, 0x00, 0xEC, 0xA8, 0x02, 0xF0, 0x09, 0xBD, 0x00, 0x1E, 0x8D, 0x1D, 0xDF, 0xE8, 0xD0, 0xF2, 0xA9, 0x01, 0x8D, 0x1C, 0xDF, 0xA9, 0x00, 0x8D, 0xA8, 0x02, 0x8D, 0xA9, 0x02, 0xAD, 0x1C, 0xDF, 0x29, 0x30, 0xC9, 0x10, 0xF0, 0xF7, 0xC9, 0x00, 0xF0, 0x49, 0xAD, 0x1C, 0xDF, 0x10, 0x12, 0xAD, 0x1E, 0xDF, 0xAE, 0xA8, 0x02, 0xE0, 0xFF, 0xF0, 0xF1, 0x9D, 0x00, 0x1C, 0xEE, 0xA8, 0x02, 0xD0, 0xE9, 0xAD, 0x1C, 0xDF, 0x29, 0x40, 0xF0, 0x12, 0xAD, 0x1F, 0xDF, 0xAE, 0xA9, 0x02, 0xE0, 0xFF, 0xF0, 0xEF, 0x9D, 0x00, 0x1D, 0xEE, 0xA9, 0x02, 0xD0, 0xE7, 0xA9, 0x02, 0x8D, 0x1C, 0xDF, 0xAD, 0x1C, 0xDF, 0x29, 0x30, 0xF0, 0x0D, 0xC9, 0x10, 0xF0, 0xB3, 0xAD, 0x1C, 0xDF, 0x29, 0xC0, 0xF0, 0xEE, 0xD0, 0xB7, 0x60])
 
 def u64_post_mem(addr, data):
     """machine:writemem with the data as a binary attachment (one request for a whole block)."""
@@ -846,9 +867,10 @@ def u64_post_mem(addr, data):
         print(f"\n[!] POST writemem failed: {e}")
         return False
 
-def _reu_wait():
+def _reu_wait(seconds=4.0):
     """Until the loader has taken the command (its mailbox goes back to 0)."""
-    for _ in range(200):
+    end = time.time() + seconds
+    while time.time() < end:
         r = u64_get(f"machine:readmem?address={REU_MBOX:X}&length=1")
         if r and r[0] == 0:
             return True
@@ -857,14 +879,271 @@ def _reu_wait():
 
 def _reu_check(addr, expect):
     """Read REU bytes back through the loader and compare (no REU, or a smaller one, fails)."""
-    write_mem(REU_BUFFER, [0] * len(expect))
-    write_mem(REU_MBOX, [2, addr & 255, addr >> 8 & 255, addr >> 16 & 255, len(expect), 0])
+    if len(expect) > 64 and u64_post_mem(REU_BUFFER, bytes(len(expect))):
+        pass
+    else:
+        write_mem(REU_BUFFER, [0] * len(expect))
+    n = len(expect)
+    write_mem(REU_MBOX, [2, addr & 255, addr >> 8 & 255, addr >> 16 & 255, n & 255, n >> 8 & 255])
     if not _reu_wait():
         return False
     return u64_get(f"machine:readmem?address={REU_BUFFER:X}&length={len(expect)}") == bytes(expect)
 
-def send_reu(path):
-    """Put a Koalavideo .reu into the Ultimate's REU and start the player (no reset in between)."""
+def _u64_json(path):
+    r = u64_get(path)
+    try:
+        return json.loads(r) if r else {}
+    except ValueError:
+        return {}
+
+def reu_settings():
+    """Turn the Ultimate's REU on at 16 MB, for now (not saved to flash: the Ultimate's own
+    setup comes back after a power cycle). The items are found by name in the C64 and cartridge
+    settings. Returns (the REU items found, the changes made)."""
+    cat = "C64 and Cartridge Settings"
+    q = lambda t: urllib.parse.quote(t, safe="")
+    items = _u64_json(f"configs/{q(cat)}").get(cat, {})
+    reu = {k: v for k, v in items.items() if re.search(r"\breu\b|ram expansion", k, re.I)}
+    on = next((k for k in reu if not re.search(r"size|preload|image|offset|base|file", k, re.I)), None)
+    size = next((k for k in reu if re.search(r"size", k, re.I)), None)
+    changed = []
+    if on and str(reu[on]).strip().lower() not in ("enabled", "on", "yes"):
+        if u64_put(f"configs/{q(cat)}/{q(on)}", {"value": "Enabled"}) == 200:
+            changed.append(f"{on}: Enabled")
+    if size and not str(reu[size]).strip().startswith("16"):
+        info = _u64_json(f"configs/{q(cat)}/{q(size)}").get(cat, {}).get(size, {})
+        vals = info.get("values") or info.get("presets") or [] if isinstance(info, dict) else []
+        value = next((str(v) for v in vals if str(v).strip().startswith("16")), "16 MB")
+        if u64_put(f"configs/{q(cat)}/{q(size)}", {"value": value}) == 200:
+            changed.append(f"{size}: {value}")
+    if not reu:
+        print(f"[!] No REU settings found in the Ultimate's {cat}: {', '.join(items) or 'nothing read'}")
+    return reu, changed
+
+def _cfg(cat, item=None):
+    q = lambda t: urllib.parse.quote(t, safe="")
+    if item is None:
+        return _u64_json(f"configs/{q(cat)}").get(cat, {})
+    info = _u64_json(f"configs/{q(cat)}/{q(item)}").get(cat, {}).get(item, {})
+    return (info.get("values") or info.get("presets") or []) if isinstance(info, dict) else []
+
+def _cfg_set(cat, item, value):
+    q = lambda t: urllib.parse.quote(t, safe="")
+    return u64_put(f"configs/{q(cat)}/{q(item)}", {"value": value}) == 200
+
+def lights_on():
+    """C64U lights for a Koalavideo with Ultimate Audio (or no) sound: the lights follow the SID at
+    $D400, which the video doesn't use then, so a silent fake SID there follows its sound. The case
+    strip and keyboard lights are put in SID music mode, for now only (not saved to flash).
+    Returns ($D400, the settings to put back) or (None, [])."""
+    saved, found = [], False
+    for cat in ("LED Strip Settings", "Keyboard Lighting"):
+        items = _cfg(cat)
+        found = found or bool(items)
+        item = next((k for k in items if re.search(r"^(?!.*(auto|sid select|pattern|color|colour|tint|intensity)).*mode",
+                                                    k, re.I)), None)
+        if not item or re.search(r"sid\s*music", str(items[item]), re.I):
+            continue
+        value = next((str(v) for v in _cfg(cat, item) if re.search(r"sid\s*music", str(v), re.I)), None)
+        if value and _cfg_set(cat, item, value):
+            saved.append((cat, item, str(items[item])))
+    if not found:
+        print("[!] Lights: no LED settings found (a C64U has them)")
+        return None, []
+    return 0xD400, saved
+
+def lights_off(saved):
+    for cat, item, value in reversed(saved):
+        _cfg_set(cat, item, value)
+
+def reu_lights(path, start, before=None):
+    """Flash the C64U's lights with a Koalavideo's sound while it plays (start: when the player
+    was started; before: the picture memory the video starts in, read just before). The player
+    loops the video, so the lights loop too, until Ctrl+C or (Viz) Stop."""
+    import koalavideo as kv
+    snd, info, kind = kv.reu_sound(open(path, "rb").read())
+    if kind in (1, 2):
+        print("[*] Lights: this video's sound plays on the SID at $D400, which is what the lights follow,")
+        print("    so they can't flash with it. Make the video with Ultimate Audio sound for the lights.")
+        emit("note", message="No lights with SID sound: make the video with Ultimate Audio sound")
+        return
+    if not snd:
+        print("[*] Lights: the video has no sound to follow"); return
+    r = subprocess.run(["ffmpeg", "-v", "error", "-f", "u8", "-ar", str(kv.RATE), "-ac", "1", "-i", "pipe:0",
+                        "-filter_complex", "[0:a]asplit=3[l1][l2][l3];[l1]lowpass=f=200[b1];"
+                        "[l2]bandpass=f=1000:width_type=o:w=2[b2];[l3]highpass=f=4000[b3];"
+                        f"[b1][b2][b3]amerge=inputs=3,aresample={LED_RATE}[ab]",
+                        "-map", "[ab]", "-f", "s16le", "-ac", "3", "pipe:1"], input=snd, stdout=subprocess.PIPE)
+    per = max(1, LED_RATE // LED_HZ) * 6
+    ticks = []
+    for o in range(0, len(r.stdout) - per + 1, per):
+        vals = struct.unpack(f"<{per // 2}h", r.stdout[o:o + per])
+        ticks.append([sum(abs(v) for v in vals[c::3]) / (per // 6) for c in range(3)])
+    if not ticks:
+        print("[!] Lights: ffmpeg gave nothing"); return
+    addr, saved = lights_on()
+    if addr is None:
+        return
+    stop = threading.Event()
+    if ENGINE:
+        def keys():
+            for line in sys.stdin:
+                if line.strip().lower() == "q":
+                    break
+            stop.set()
+        threading.Thread(target=keys, daemon=True).start()
+    _led_state.update(avg=[0.0, 0.0, 0.0], on=[0, 0, 0])
+    print("[*] Lights: the C64U's lights follow the video's sound (a silent fake SID at $D400)"
+          + ("" if ENGINE else "; Ctrl+C stops them"))
+    if info:
+        print("[*] The info screen stays until a key is pressed on the C64; the lights start with the video")
+        emit("note", message="The info screen stays until you press a key on the C64")
+    emit("note", message="The C64U's lights follow the video's sound (and loop with it): Stop ends them")
+    try:
+        write_mem(addr, [0] * 25)                       # silent: volume 0
+        # the video has started when its first picture lands in the C64's memory (screen RAM
+        # at $8400, the middle of the picture; the info screen uses $0400)
+        t0, first = start + 0.7, before
+        while first and not stop.is_set():
+            r = u64_get("machine:readmem?address=8590&length=64")
+            if not r:
+                break
+            if r != first:
+                t0 = time.time()
+                break
+            stop.wait(0.05)
+        while not stop.is_set():
+            n = int((time.time() - t0) * LED_HZ)
+            if n >= 0:                              # the player loops the video, and so do the lights
+                write_mem(addr, leds_tick(ticks[n % len(ticks)]))
+            stop.wait(max(0.0, t0 + (n + 1) / LED_HZ - time.time()))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        write_mem(addr, [0] * 25)
+        lights_off(saved)
+        print("[*] Lights: back to the Ultimate's own settings")
+
+REU_FOLDER = "/SD/viz"       # where a .reu goes on the Ultimate (FTP), for it to load into the REU itself
+
+def ftp_put(data, folder, name):
+    """Upload data to the Ultimate by FTP as folder/name, making the folder if it isn't there
+    (a file there with that name is deleted first)."""
+    import ftplib, io
+    ip = U64.replace("http://", "")
+    try:
+        ftp = ftplib.FTP()
+        ftp.connect(ip, 21, timeout=30)
+        ftp.login()
+        ftp.set_pasv(False)                 # as the curl uploads do (--ftp-port -)
+        ftp.cwd("/")
+        for part in [p for p in folder.split("/") if p]:
+            try:
+                ftp.cwd(part)
+            except ftplib.error_perm:
+                ftp.mkd(part); ftp.cwd(part)
+        try:
+            ftp.delete(name)
+        except ftplib.error_perm:
+            pass
+        sent, t0, last = [0], time.time(), [0.0]
+        def step(block):
+            sent[0] += len(block)
+            if time.time() - last[0] > 0.25 or sent[0] == len(data):
+                last[0] = time.time()
+                rate = sent[0] / max(0.001, time.time() - t0) / 1024
+                print(f"\r[*] Uploading to the Ultimate: {sent[0] // 1024} / {len(data) // 1024} KB  ({rate:.0f} KB/s)",
+                      end="", flush=True)
+                emit("reu-send", done=sent[0], total=len(data))
+        ftp.storbinary(f"STOR {name}", io.BytesIO(data), blocksize=65536, callback=step)
+        ftp.quit()
+        print()
+        return True
+    except (OSError, EOFError, ftplib.Error) as e:
+        print(f"\n[!] FTP upload to {folder} failed: {e}")
+        return False
+
+REU_UCI_CMD, REU_UCI_DATA, REU_UCI_STAT = 0x1E00, 0x1C00, 0x1D00
+
+def uci(cmd, wait=60.0):
+    """Send the Ultimate a command through its command interface, by way of the loader.
+    Returns (the reply, the status text), or (None, None) when the loader doesn't answer."""
+    write_mem(REU_UCI_CMD, cmd)
+    write_mem(REU_MBOX, [4, len(cmd)])
+    if not _reu_wait(wait):
+        return None, None
+    m = u64_get(f"machine:readmem?address={REU_MBOX + 1:X}&length=2") or b"\0\0"
+    data = u64_get(f"machine:readmem?address={REU_UCI_DATA:X}&length={m[0]}") if m[0] else b""
+    st = u64_get(f"machine:readmem?address={REU_UCI_STAT:X}&length={m[1]}") if m[1] else b""
+    return data or b"", (st or b"").decode("latin-1").strip()
+
+def uci_load_reu(folder, name, size):
+    """Have the Ultimate load folder/name from its own storage into the REU (from address 0):
+    the control target's LOAD_REU, or else the Ultimate DOS (change dir, open, LOAD_REU, close)."""
+    path = f"{folder.rstrip('/')}/{name}"
+    data, st = uci(b"\x04\x08" + path.encode("latin-1"))
+    if st is None:
+        print("[!] The loader stopped answering"); return False
+    if st.startswith("00"):
+        return True
+    print(f"[*] Load REU (control): {st or 'no answer'}; trying the Ultimate DOS")
+    tried = []
+    for d in dict.fromkeys([folder, folder.rstrip("/") + "/"]):
+        _, st = uci(b"\x01\x11" + d.encode("latin-1"))
+        tried.append(f"{d}: {st}")
+        if st and st.startswith("00"):
+            break
+    else:
+        print(f"[!] The Ultimate couldn't go to {folder} ({'; '.join(tried)})"); return False
+    _, st = uci(b"\x01\x02\x01" + name.encode("latin-1"))
+    if not (st or "").startswith("00"):
+        print(f"[!] The Ultimate couldn't open {path}: {st}"); return False
+    data, st = uci(b"\x01\x21" + (0).to_bytes(4, "little") + size.to_bytes(4, "little"))
+    uci(b"\x01\x03")
+    if not (st or "").startswith(("00", "02")):
+        print(f"[!] The Ultimate couldn't load {path} into the REU: {st}"); return False
+    print(f"[*] {(data or b'').decode('latin-1').strip() or 'Loaded into the REU'}")
+    return True
+
+def ftp_delete(folder, name):
+    import ftplib
+    try:
+        ftp = ftplib.FTP()
+        ftp.connect(U64.replace("http://", ""), 21, timeout=30)
+        ftp.login(); ftp.set_pasv(False)
+        ftp.delete(f"{folder.rstrip('/')}/{name}")
+        ftp.quit()
+        return True
+    except (OSError, EOFError, ftplib.Error):
+        return False
+
+def play_settings(data):
+    """The rest of what a Koalavideo needs, set for now (not saved to flash): no cartridge (it
+    would stop the REU), the command interface on (to load from the SD card, and the player's own),
+    and Ultimate Audio mapped for an Ultimate Audio video. Returns notes."""
+    cat, notes = "C64 and Cartridge Settings", []
+    items = _cfg(cat)
+    cart = next((k for k in items if re.fullmatch(r"cartridge", k, re.I)), None)
+    if cart and str(items[cart]).strip() not in ("", "None", "none"):
+        value = next((str(v) for v in _cfg(cat, cart) if str(v).strip() in ("", "None", "none")), "")
+        if _cfg_set(cat, cart, value):
+            notes.append(f"no cartridge (was {items[cart]})")
+    ci = next((k for k in items if re.search(r"command\s*interface", k, re.I)), None)
+    if ci and not re.match(r"enabled|on", str(items[ci]), re.I) and _cfg_set(cat, ci, "Enabled"):
+        notes.append(f"{ci}: Enabled")
+    audio = next((data[16 * n + 7] for n in range(1, (data[15] + 1) if len(data) > 16 else 0)
+                  if data[16 * n:16 * n + 5] == b"AUDIO"), None)
+    if audio is not None and (audio - 32) // 4 == 3:            # Ultimate Audio sound
+        ua = next((k for k in items if re.search(r"ultimate\s*audio", k, re.I)), None)
+        if ua and not re.match(r"enabled|on", str(items[ua]), re.I) and _cfg_set(cat, ua, "Enabled"):
+            notes.append(f"{ua}: Enabled")
+    return notes
+
+def send_reu(path, lights=False, how="sd", keep=False):
+    """Put a Koalavideo .reu into the Ultimate's REU and start the player (no reset in between).
+    how: "sd" = by FTP to REU_FOLDER, then the Ultimate loads it into the REU itself (keep: leave
+    it there afterwards); "direct" = into the REU through the C64's memory, a block at a time.
+    lights: then flash the C64U's lights with its sound until it ends."""
     player = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), KV_PLAYER)
     if not os.path.isfile(player):
         print(f"[!] {KV_PLAYER} (daddlerTL's Koalavideo player) not found at {player}"); return False
@@ -873,6 +1152,19 @@ def send_reu(path):
         print(f"[!] {path} is not a Koalavideo REU"); return False
     if not smoke_test():
         return False
+    reu, changed = reu_settings()
+    if changed:
+        print(f"[*] Turned on the Ultimate's REU for now ({'; '.join(changed)}); its saved settings are unchanged")
+        emit("note", message="Turned on the Ultimate's REU at 16 MB for now")
+    for note in play_settings(data):
+        print(f"[*] For now: {note}")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(path)).strip("-") or "video.reu"
+    if how == "sd":
+        print(f"[*] Uploading to {REU_FOLDER.rstrip('/')}/{name} on the Ultimate (FTP)...")
+        if not ftp_put(data, REU_FOLDER, name):
+            print("[!] Try sending it straight into the REU instead (--reu-send direct)")
+            emit("note", message="The upload to the SD card failed: try Straight into the REU")
+            return False
     print("[*] Rebooting C64...")
     u64_put("machine:reboot")
     time.sleep(4.0)
@@ -882,8 +1174,24 @@ def send_reu(path):
         print("[!] Could not start the REU loader"); return False
     time.sleep(1.5)
     post_ok = True
+    last = (len(data) - 1) // REU_BLOCK * REU_BLOCK
+    if how == "sd":
+        print("[*] The Ultimate loads the video into the REU...")
+        ok = uci_load_reu(REU_FOLDER, name, len(data))
+        # 32 KB from the start, the middle and the end, compared byte for byte: whole pictures, so
+        # an older video in the REU (the same one with another scroller, say) can't pass
+        spots = sorted({0, len(data) // 2 // 256 * 256, last})
+        if ok and not all(_reu_check(o, data[o:o + REU_BLOCK]) for o in spots):
+            print("[!] The REU doesn't hold the video the Ultimate was asked to load"); ok = False
+        if not keep:
+            ftp_delete(REU_FOLDER, name)
+        if not ok:
+            print("[!] Try sending it straight into the REU instead (--reu-send direct)")
+            emit("note", message="The Ultimate couldn't load it from the SD card: try Straight into the REU")
+            return False
+        print("[*] The Ultimate has the video in its REU" + (f" (kept as {REU_FOLDER.rstrip('/')}/{name})" if keep else ""))
     t0 = time.time()
-    for i, a in enumerate(range(0, len(data), REU_BLOCK)):
+    for i, a in enumerate(range(0, len(data) if how != "sd" else 0, REU_BLOCK)):
         block = data[a:a + REU_BLOCK]
         if post_ok:
             post_ok = u64_post_mem(REU_BUFFER, block)
@@ -896,14 +1204,15 @@ def send_reu(path):
         if not _reu_wait():
             print("\n[!] The REU loader stopped answering"); return False
         if i == 0 and not _reu_check(0, data[:16]):
-            print("\n[!] No REU answered. Turn on the REU at 16 MB in the Ultimate's C64 and cartridge")
-            print("    settings (and Ultimate Audio, for an Ultimate Audio video), then try again.")
+            print("\n[!] No REU answered, even after turning it on: " + (
+                f"the REU settings read {reu}" if reu else "no REU settings were found") + ".")
+            print("    Check the REU in the Ultimate's C64 and cartridge settings (a cartridge that")
+            print("    can't share the bus with an REU stops it), then try again.")
             return False
         done = a + n
         rate = done / max(0.001, time.time() - t0) / 1024
         print(f"\r[*] Sending to the REU: {done // 1024} / {len(data) // 1024} KB  ({rate:.0f} KB/s)", end="", flush=True)
         emit("reu-send", done=done, total=len(data))
-    last = (len(data) - 1) // REU_BLOCK * REU_BLOCK
     if not _reu_check(last, data[last:last + 16]):
         print("\n[!] The end of the video didn't stick: is the REU set to 16 MB?"); return False
     print("\n[*] REU loaded. Starting daddlerTL's Koalavideo player...")
@@ -912,8 +1221,35 @@ def send_reu(path):
         u64_post_mem(prg[0] | prg[1] << 8, prg[2:])
     else:
         write_mem(prg[0] | prg[1] << 8, prg[2:])
+    before = u64_get("machine:readmem?address=8590&length=64") if lights else None
     write_byte(REU_MBOX, 3)
+    if lights:
+        reu_lights(path, time.time(), before)
     return True
+
+def song_info(path, kind):
+    """A song's details: a .sid's header (title, author, released), or a file's tags (title, artist,
+    album, year). kind "video": the video's own title."""
+    info = {}
+    try:
+        if kind == "sid":
+            h = open(path, "rb").read(0x76)
+            if h[:4] in (b"PSID", b"RSID"):
+                f = lambda o: h[o:o + 32].split(b"\0")[0].decode("latin-1").strip()
+                info = {"title": f(0x16), "author": f(0x36), "released": f(0x56)}
+        else:
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", path],
+                               capture_output=True, text=True)
+            tags = {k.lower(): v for k, v in json.loads(r.stdout or "{}").get("format", {}).get("tags", {}).items()}
+            info = {"title": tags.get("title", ""), "artist": tags.get("artist") or tags.get("album_artist", ""),
+                    "album": tags.get("album", ""), "year": (tags.get("date") or tags.get("year") or "")[:4]}
+            if kind == "video":
+                info = {"title": info["title"], "artist": info["artist"]}
+    except (OSError, ValueError):
+        pass
+    if not info.get("title"):
+        info["title"] = os.path.splitext(os.path.basename(path))[0]
+    return {k: v for k, v in info.items() if v}
 
 def _reu_ask(prompt, options, default, flag=None):
     if flag is not None:
@@ -934,11 +1270,16 @@ def save_reu(args):
         else:
             src = os.path.expanduser(args.file) if args.file else \
                   os.path.expanduser(input("Video file or URL: ").strip())
+        link_info = None
         if is_url(src):
             print("[*] Downloading the video (yt-dlp)...")
             dst = os.path.join(tmpdir, "video.mp4")
-            subprocess.run(["yt-dlp", "-q", "--no-playlist", "-f", "bv*[height<=480]+ba/b[height<=480]/b",
-                            "--merge-output-format", "mp4", "-o", dst] + _YTDLP_COOKIE_ARGS + [src])
+            r = subprocess.run(["yt-dlp", "-q", "--no-playlist", "-f", "bv*[height<=480]+ba/b[height<=480]/b",
+                                "--merge-output-format", "mp4", "-o", dst, "--print", "after_move:%(title)s\t%(channel)s"]
+                               + _YTDLP_COOKIE_ARGS + [src], stdout=subprocess.PIPE, text=True)
+            got = (r.stdout or "").strip().splitlines()
+            if got and "\t" in got[-1]:
+                link_info = dict(zip(("title", "artist"), got[-1].split("\t", 1)))
             if not os.path.isfile(dst):
                 print("[!] Download failed"); return False
             src = dst
@@ -968,6 +1309,10 @@ def save_reu(args):
                 audio, seconds = ra, kv.duration(ra) or vlen
             print(f"[*] Audio: {os.path.basename(ra)}  (the video loops until it ends)")
         has_sound = kv.has_audio(audio)
+        if ra:
+            song = song_info(ra, "sid" if os.path.splitext(ra)[1].lower() in SID_EXTS else "audio")
+        else:
+            song = {k: v for k, v in (link_info or {}).items() if v} or song_info(src, "video")
 
         shape = _reu_ask("Picture shape? [1=16:10 full screen, 2=16:9, 3=4:3, 4=2.35:1] (default 2): ",
                          {"1": 1, "2": 2, "3": 3, "4": 4}, 2, args.reu_shape)
@@ -995,6 +1340,33 @@ def save_reu(args):
 
         fps = 50 / speed
         sound_on = model != "none"
+
+        # the song's details: a scroller in the pictures and / or the player's info screen
+        auto = kv.song_lines(song)[0]
+        texts = args.reu_text
+        if texts is None:
+            ans = input(f"Scroller text? [Enter=none, s=the song's details ({auto}), or type it]: ").strip()
+            texts = [auto] if ans.lower() == "s" else [ans] if ans else []
+        if [t for t in texts if t.lower() == "song"]:
+            texts = kv.song_lines(song, 2 if len(texts) > 1 else 1)
+        scroller = None
+        if [t for t in texts if t.strip()]:
+            col = (args.reu_scroll_color or "1").lower()
+            col = col if col in ("rainbow", "bands", "cycle") else int(col) & 15 if col.isdigit() else 1
+            sh = (args.reu_scroll_shadow or "11").lower()
+            sh = None if sh in ("off", "none", "no") else "auto" if sh == "auto" else int(sh) & 15 if sh.isdigit() else 11
+            scroller = kv.Scroller(texts, args.reu_scroll or "overlay", args.reu_scroll_at or "bottom",
+                                   args.reu_scroll_size or 1, col, sh, args.reu_scroll_speed or "medium", fps)
+            print(f"[*] Scroller: {' / '.join(scroller.lines)}  ({'strip' if scroller.strip else 'over the video'}, "
+                  f"{'top' if scroller.top else 'bottom'})")
+        info = args.reu_info
+        if info is None:
+            ans = input("Info screen with the song's details before the video? [y/N]: ").strip().lower()
+            info = ["song"] if ans in ("y", "yes") else []
+        if info == ["song"]:
+            info = [v for v in (song.get("title"), song.get("artist") or song.get("author"),
+                                song.get("album"), song.get("released") or song.get("year")) if v]
+        info = [l for l in info if l.strip()] or None
         nmax = kv.max_pictures(shape, fps, sound_on)
         if not seconds:
             print("[!] Can't tell how long the video is"); return False
@@ -1005,7 +1377,8 @@ def save_reu(args):
         print(f"[*] Koalavideo: {kv.SHAPES[shape][0]}, {kv.SPEEDS[speed]}, sound {model}, "
               f"{n} pictures ({secs:.1f} s)")
         klas, t0 = [], time.time()
-        for k in kv.frames(src, shape, fps, secs, BKGD_PALETTES[pal], dither, viz, audio, loop=bool(ra)):
+        for k in kv.frames(src, shape, fps, secs, BKGD_PALETTES[pal], dither, viz, audio, loop=bool(ra),
+                           scroller=scroller):
             klas.append(k)
             if len(klas) % 25 == 0 or len(klas) == n:
                 print(f"\r[*] Pictures: {len(klas)} / {n}", end="", flush=True)
@@ -1016,15 +1389,15 @@ def save_reu(args):
         if not klas:
             print("[!] ffmpeg gave no pictures"); return False
         samples = kv.sound(audio, len(klas) / fps) if sound_on else None
-        reu, used = kv.build(klas, shape, speed, samples, model)
+        reu, used = kv.build(klas, shape, speed, samples, model, info=info)
         out = os.path.expanduser(args.save_reu)
         open(out, "wb").write(reu)
         print(f"[*] Saved {out}  ({used // 1024} KB of 16 MB used)")
-        print("[*] On the Ultimate: REU on at 16 MB, load the .reu into it, then run koalavideo.prg")
+        print("[*] On the Ultimate: REU on at 16 MB, load the .reu into it, then run koalavideo-reu-play.prg")
         if model == "ua":
             print("[*] Ultimate Audio sound: turn on Ultimate Audio in the Ultimate's settings")
         if args.play_reu or input("Send it to the Ultimate and play it now? [y/N]: ").strip().lower() in ("y", "yes"):
-            return send_reu(out)
+            return send_reu(out, args.reu_leds, args.reu_send or "sd", args.reu_keep)
         return True
     finally:
         for f in os.listdir(tmpdir):
@@ -2809,7 +3182,7 @@ def bkgd_top(bk, top_screen, mode_col):
     return bytes(chars), bytes(cols)
 
 def main():
-    global U64, NO_C64, FPS, VIZ_MODE, VIZ_W, LEDS, _YTDLP_COOKIE_ARGS, ENGINE, ENGINE_ANSWERS  # noqa: PLW0603
+    global U64, NO_C64, FPS, VIZ_MODE, VIZ_W, LEDS, _YTDLP_COOKIE_ARGS, ENGINE, ENGINE_ANSWERS, REU_FOLDER  # noqa: PLW0603
 
     def _kill_proc(p):
         if p is None:
@@ -2855,10 +3228,12 @@ def main():
 
     if args.save_reu or args.play_reu:
         U64 = f"http://{args.ip}"
+        if args.reu_folder:
+            REU_FOLDER = args.reu_folder
         if args.save_reu:
             ok = save_reu(args)
         elif args.file and args.file.lower().endswith(".reu"):
-            ok = send_reu(os.path.expanduser(args.file))
+            ok = send_reu(os.path.expanduser(args.file), args.reu_leds, args.reu_send or "sd", args.reu_keep)
         else:
             print("[!] --play-reu needs a .reu file (or use it with --save-reu)"); ok = False
         sys.exit(0 if ok else 1)

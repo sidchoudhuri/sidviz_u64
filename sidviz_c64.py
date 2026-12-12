@@ -281,6 +281,10 @@ def parse_args():
     p.add_argument("--save",     metavar="FILE.mp3",     help="Save YouTube stream to MP3 (YouTube mode only)")
     p.add_argument("--save-petscii", metavar="FILE.mp4",
                    help="Save the PETSCII rendering itself as an MP4 video (camera and video modes)")
+    p.add_argument("--duo-bg", type=int, choices=range(16), metavar="0-15",
+                   help="Camera/video two-colour mode: the background colour (default 6, blue)")
+    p.add_argument("--duo-fg", type=int, choices=range(16), metavar="0-15",
+                   help="Camera/video two-colour mode: the character colour (default 14, light blue)")
     p.add_argument("--no-c64", action="store_true",
                    help="With --save-petscii: only render the PETSCII video, without the Ultimate")
     p.add_argument("--yt-search", metavar="QUERY",        help="Search YouTube by title/artist and choose a result")
@@ -1152,7 +1156,7 @@ def start_ffmpeg_waveform_file(filepath, height=HEIGHT, seek_secs=0.0):
     print("[*] ffmpeg waveform (file) started."); return p
 
 def start_ffmpeg_camera(device="0", height=HEIGHT):
-    """Capture live camera frames, scale to C64 screen size, output as raw gray pixels."""
+    """Capture live camera frames, scale to C64 screen size, output as raw RGB pixels."""
     if sys.platform == "darwin":
         # macOS: AVFoundation. Must specify -framerate 30 explicitly:
         # without it ffmpeg auto-selects 29.97 (NTSC drop-frame) which AVFoundation
@@ -1170,10 +1174,10 @@ def start_ffmpeg_camera(device="0", height=HEIGHT):
           f"scale={WIDTH}:{height}:flags=lanczos,"
           f"unsharp=5:5:0.5:5:5:0.0,"
           f"eq=contrast=1.5:gamma=0.9,"
-          f"format=gray")
+          f"format=rgb24")
     cmd = (["ffmpeg", "-loglevel", "error"] + input_flags +
            ["-vf", vf,
-            "-f", "rawvideo", "-pix_fmt", "gray", "-r", str(FPS), "pipe:1"])
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-r", str(FPS), "pipe:1"])
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE)
     # Give ffmpeg a moment to open the device; if it exits immediately the camera failed.
@@ -1188,15 +1192,15 @@ def start_ffmpeg_camera(device="0", height=HEIGHT):
     return p
 
 def start_ffmpeg_video_frames(source, height=HEIGHT):
-    """Extract grayscale video frames from a file at target FPS."""
+    """Extract RGB video frames from a file at target FPS."""
     vf = (f"fps={FPS},scale={WIDTH}:{height}:flags=lanczos,"
           f"unsharp=5:5:0.5:5:5:0.0,"
           f"eq=contrast=1.5:gamma=0.9,"
-          f"format=gray")
+          f"format=rgb24")
     # -re: pace output to real-time so the pipe doesn't overflow and ffmpeg
     # doesn't race through the whole file before the main loop can consume frames.
     cmd = ["ffmpeg", "-loglevel", "quiet", "-re", "-i", source,
-           "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
+           "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     print(f"[*] ffmpeg video frames started: {os.path.basename(source)}")
     return p
@@ -1210,11 +1214,11 @@ def start_yt_video_frames(url, height=HEIGHT):
     vf = (f"fps={FPS},scale={WIDTH}:{height}:flags=lanczos,"
           f"unsharp=5:5:0.5:5:5:0.0,"
           f"eq=contrast=1.5:gamma=0.9,"
-          f"format=gray")
+          f"format=rgb24")
     # -re: read input at native speed — yt-dlp delivers compressed video faster
     # than real-time; without it ffmpeg races through all frames at once.
     cmd = ["ffmpeg", "-loglevel", "quiet", "-re", "-i", "pipe:0",
-           "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
+           "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
     p = subprocess.Popen(cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     yt_proc.stdout.close()
     print("[*] yt-dlp + ffmpeg video frames started.")
@@ -1475,7 +1479,7 @@ def emit(event, **kw):
 
 _charset_sent = [False]
 
-def emit_screen(screen_codes, colors):
+def emit_screen(screen_codes, colors, rgb=None, bg=0, border=0):
     """The PETSCII frame going into --save-petscii, for Viz to show (engine mode only)."""
     if not ENGINE:
         return
@@ -1486,8 +1490,9 @@ def emit_screen(screen_codes, colors):
             cs = b"".join(_C64_CHAR_FALLBACK.get(c, b"\x00" * 8) for c in range(256))
         emit("charset", data=base64.b64encode(cs).decode(), palette=C64_PALETTE_RGB)
         _charset_sent[0] = True
+    extra = {"rgb": base64.b64encode(rgb).decode()} if rgb is not None else {}
     emit("screen", cols=WIDTH, sc=base64.b64encode(bytes(screen_codes)).decode(),
-         col=base64.b64encode(bytes(colors)).decode())
+         col=base64.b64encode(bytes(colors)).decode(), bg=bg, border=border, **extra)
 
 def question_key(prompt):
     """A question's key: its wording up to the "?" (or "[" / ":"), lower case."""
@@ -1510,9 +1515,9 @@ def show_frame(n, text):
 def handle_key(ch, state):
     """One key (or Viz command): False when it's quit."""
     if ch in ("c", "C"):
-        state["cam_color"]     = (state["cam_color"] + 1) % 3
+        state["cam_color"]     = (state["cam_color"] + 1) % state.get("cam_modes", 3)
         state["color_pending"] = True
-        label = ["rainbow", "white", "fire"][state["cam_color"]]
+        label = CAM_COLOR_NAMES[state["cam_color"]]
         sys.stdout.write(f"\r\n[*] Camera color -> {label}\r\n")
     elif ch in ("v", "V"):
         state["viz_color"]     = (state["viz_color"] + 1) % 3
@@ -1664,19 +1669,19 @@ def start_petscii_recorder(filepath, num_cols, num_rows, block=PETSCII_BLOCK,
     print(f"[*] PETSCII recorder: {filepath} ({out_w}x{out_h} @ {FPS}fps){atag}")
     return p
 
-def _cached_char_cell(screen_code, fg_color, block=PETSCII_BLOCK):
-    """Render one C64 character cell as block×block RGB bytes; result is cached."""
-    key = (screen_code, fg_color & 0x0F)
+def _cached_char_cell(screen_code, fg, block=PETSCII_BLOCK, bg=b'\x00\x00\x00'):
+    """Render one C64 character cell as block×block RGB bytes; result is cached.
+    fg, bg: RGB bytes."""
+    key = (screen_code, fg, bg, block)
     cached = _char_cell_cache.get(key)
     if cached is not None:
         return cached
+    if len(_char_cell_cache) > 50000:
+        _char_cell_cache.clear()
     if _C64_CHARGEN is not None:
         bm = _C64_CHARGEN[screen_code * 8 : screen_code * 8 + 8]
     else:
         bm = _C64_CHAR_FALLBACK.get(screen_code, b'\x00' * 8)
-    r, g, b = C64_PALETTE_RGB[fg_color & 0x0F]
-    fg = bytes([r, g, b])
-    bg = b'\x00\x00\x00'
     scale = block // 8   # 2× for block=16
     cell = bytearray(block * block * 3)
     for row8 in range(8):
@@ -1691,15 +1696,23 @@ def _cached_char_cell(screen_code, fg_color, block=PETSCII_BLOCK):
     _char_cell_cache[key] = result
     return result
 
-def _render_petscii_frame(screen_codes, colors, num_cols, num_rows, block=PETSCII_BLOCK):
+def _render_petscii_frame(screen_codes, colors, num_cols, num_rows, block=PETSCII_BLOCK,
+                          rgb=None, bg=0, border=0):
     """Render a full PETSCII frame as raw RGB24 bytes using cached C64 char bitmaps.
-    screen_codes: PETSCII screen code per cell; colors: C64 color index per cell."""
+    screen_codes: PETSCII screen code per cell; colors: C64 color index per cell;
+    rgb: a true colour per cell instead (3 bytes each); bg: the background's C64 colour."""
     bstride = block * 3
+    bgc = bytes(C64_PALETTE_RGB[bg & 15])
+    pal = [bytes(c) for c in C64_PALETTE_RGB]
     lines = []
     for row in range(num_rows):
         base = row * num_cols
-        cells = [_cached_char_cell(screen_codes[base + col], colors[base + col], block)
-                 for col in range(num_cols)]
+        if rgb is not None:
+            cells = [_cached_char_cell(screen_codes[base + col], rgb[3 * (base + col):3 * (base + col) + 3],
+                                       block, bgc) for col in range(num_cols)]
+        else:
+            cells = [_cached_char_cell(screen_codes[base + col], pal[colors[base + col] & 15], block, bgc)
+                     for col in range(num_cols)]
         for br in range(block):
             off = br * bstride
             end = off + bstride
@@ -1713,6 +1726,93 @@ def _screen_code_color(screen_code, color_mode, col_x, white_lut, fire_lut, rain
     if color_mode == 1:
         return white_lut.get(screen_code, 1)
     return fire_lut.get(screen_code, 8)
+
+# ---------------------------------------------------------------------------
+# Camera/video colour modes: 0-2 colour by character density, 3 the video's own colours
+# (the nearest C64 colour on the C64), 4 the nearest C64 colours, 5 two colours you choose
+# ---------------------------------------------------------------------------
+CAM_COLOR_NAMES  = ["rainbow", "white", "fire", "original", "C64 colours", "two colours"]
+CAM_COLOR_TAGS   = "RWFOCD"
+CAM_COLOR_PROMPT = ("Color mode? [0=rainbow, 1=white, 2=fire, 3=original, 4=C64 colours, "
+                    "5=two colours] (default 0): ")
+CAM_CFLAG = {0: 2, 1: 1, 2: 3, 3: 5, 4: 5, 5: 5}   # 5: the C64 leaves colour RAM to Python
+
+def duo_colors(args, ask):
+    """The two colours (background, characters): --duo-bg/--duo-fg, else asked, else blue / light blue."""
+    def one(val, prompt, default):
+        if val is not None:
+            return val
+        if not ask:
+            return default
+        a = input(prompt).strip()
+        return int(a) if a.isdigit() and int(a) <= 15 else default
+    bg = one(args.duo_bg, "Background colour? [0-15] (default 6, blue): ", 6)
+    fg = one(args.duo_fg, "Character colour? [0-15] (default 14, light blue): ", 14)
+    if fg == bg:
+        fg = 0 if bg == 1 else 1
+        print(f"[!] The characters can't be the background's colour: using {fg}.")
+    return bg, fg
+
+def _c64_luma(c):
+    r, g, b = C64_PALETTE_RGB[c & 15]
+    return r * 77 + g * 150 + b * 29
+
+_nearest_c64_cache = {}
+def nearest_c64(r, g, b):
+    """The C64 colour (not black) nearest an RGB colour."""
+    key = (r >> 3, g >> 3, b >> 3)
+    c = _nearest_c64_cache.get(key)
+    if c is None:
+        c = min(range(1, 16), key=lambda i: (r - C64_PALETTE_RGB[i][0]) ** 2 +
+                (g - C64_PALETTE_RGB[i][1]) ** 2 + (b - C64_PALETTE_RGB[i][2]) ** 2)
+        _nearest_c64_cache[key] = c
+    return c
+
+def cam_frame_split(rgb, cmode, duo):
+    """An RGB frame -> each cell's brightness (for the characters) and its colour."""
+    luma = bytes((rgb[i] * 77 + rgb[i + 1] * 150 + rgb[i + 2] * 29) >> 8 for i in range(0, len(rgb), 3))
+    if cmode == 5 and _c64_luma(duo[1]) < _c64_luma(duo[0]):
+        luma = bytes(255 - v for v in luma)    # dark characters on a light background
+    return luma, rgb
+
+def cam_cell_colors(cmode, screen, rgb, wlut, flut, duo):
+    """Each cell's C64 colour, and in original mode its true colour (RGB) for the recording.
+    The characters carry the brightness, so a cell's colour is its hue at full brightness."""
+    n = len(screen)
+    if cmode == 0:
+        return bytes(RAINBOW_TAB[i % WIDTH] for i in range(n)), None
+    if cmode in (1, 2):
+        lut, dflt = (wlut, 1) if cmode == 1 else (flut, 8)
+        return bytes(lut.get(c, dflt) for c in screen), None
+    if cmode == 5:
+        return bytes([duo[1]] * n), None
+    cols = bytearray(n)
+    true = bytearray(n * 3) if cmode == 3 else None
+    for i in range(n):
+        r, g, b = rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]
+        m = max(r, g, b)
+        if m < 24:
+            r = g = b = 255
+        else:
+            r, g, b = (r * 255 // m) & 0xF8, (g * 255 // m) & 0xF8, (b * 255 // m) & 0xF8
+        cols[i] = nearest_c64(r, g, b)
+        if true is not None:
+            true[3 * i:3 * i + 3] = bytes((r, g, b))
+    return bytes(cols), (bytes(true) if true is not None else None)
+
+def cam_screen_colors(cmode, duo):
+    """The C64's background and border: the two colours in two-colour mode, else black."""
+    bg, border = (duo[0], duo[1]) if cmode == 5 else (0, 0)
+    write_byte(0xD021, bg)
+    write_byte(0xD020, border)
+
+def cam_record_extra(cmode, duo, all_col, true_rgb, first_row):
+    """For the recording and Viz: the background and border, and in original mode the true
+    colours (true_rgb covers the rows from first_row down; rows above keep their C64 colours)."""
+    ex = {"bg": duo[0] if cmode == 5 else 0, "border": duo[1] if cmode == 5 else 0}
+    if true_rgb is not None:
+        ex["rgb"] = b"".join(bytes(C64_PALETTE_RGB[c & 15]) for c in all_col[:first_row * WIDTH]) + true_rgb
+    return ex
 
 def _apply_freq_gradient(raw, color_mode, height=HEIGHT):
     """Apply a per-mode vertical gradient to showfreqs frames so density/fire
@@ -2835,8 +2935,9 @@ def main():
         if args.color:      color_mode_init = 0
         elif args.no_color: color_mode_init = 1
         else:
-            ans = input("Color mode? [0=rainbow, 1=white, 2=fire] (default 0): ").strip()
-            color_mode_init = int(ans) if ans in ("0","1","2") else 0
+            ans = input(CAM_COLOR_PROMPT).strip()
+            color_mode_init = int(ans) if ans in ("0","1","2","3","4","5") else 0
+        duo = duo_colors(args, ask=color_mode_init == 5)
 
         print(f"[*] Viz mode: camera  device: {camera_device}")
 
@@ -2995,7 +3096,8 @@ def main():
                 write_mem(0xDC04, [0xF8, 0x4C])
             write_byte(0xDC0E, 0x11)
 
-        _cflag_map = {0: 2, 1: 1, 2: 3}
+        _cflag_map = CAM_CFLAG
+        cam_screen_colors(color_mode_init, duo)
         if blend_viz_mode:
             write_byte(COLOR_FLAG, 5)  # manual mode — Python writes color RAM per-pixel
         else:
@@ -3005,7 +3107,7 @@ def main():
         # --- Camera display dimensions (needed by viz ffmpeg start calls below) ---
         cam_ext_rows   = 6
         cam_height     = HEIGHT + cam_ext_rows   # 23 rows total (rows 2-24)
-        cam_frame_size = WIDTH * cam_height      # 920
+        cam_frame_size = WIDTH * cam_height * 3  # 920 cells, RGB
         viz_frame_size = WIDTH * cam_height      # 920 — blend covers all 23 rows
 
         # --- Start audio + optional blend viz processes ---
@@ -3035,7 +3137,7 @@ def main():
                           "restricting camera to rows 8-24 to avoid corrupting SID driver")
                     cam_ext_rows   = 0
                     cam_height     = HEIGHT
-                    cam_frame_size = WIDTH * HEIGHT
+                    cam_frame_size = WIDTH * HEIGHT * 3
                     viz_frame_size = WIDTH * HEIGHT
                 if blend_viz_mode:
                     make_fifo(FIFO_PATH)
@@ -3180,10 +3282,10 @@ def main():
                                     i2 = petscii_queue.get_nowait()
                                     if i2 is None:
                                         if last_item is not None:
-                                            sc, col = last_item
+                                            sc, col, ex = last_item
                                             try:
                                                 petscii_recorder.stdin.write(
-                                                    _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK))
+                                                    _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK, **ex))
                                             except Exception:
                                                 pass
                                         return
@@ -3194,10 +3296,10 @@ def main():
                         except queue.Empty:
                             pass  # timed out → fall through to write
                     if last_item is not None:
-                        sc, col = last_item
+                        sc, col, ex = last_item
                         try:
                             petscii_recorder.stdin.write(
-                                _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK))
+                                _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK, **ex))
                         except Exception:
                             break
                     next_write += interval
@@ -3263,6 +3365,7 @@ def main():
 
         state   = {
             "cam_color":     color_mode_init,
+            "cam_modes":     len(CAM_COLOR_NAMES),
             "viz_color":     viz_color_mode_init,
             "color_pending": False,
             "viz_pending":   None,
@@ -3344,6 +3447,7 @@ def main():
 
                 if state["color_pending"]:
                     state["color_pending"] = False
+                    cam_screen_colors(state["cam_color"], duo)
                     if not viz_ffmpeg_proc:
                         # Non-blend: let C64 IRQ handle color RAM
                         write_byte(COLOR_FLAG, _cflag_map[state["cam_color"]])
@@ -3421,6 +3525,7 @@ def main():
                 if raw is None:
                     time.sleep(0.010)
                     continue
+                raw, cell_rgb = cam_frame_split(raw, state["cam_color"], duo)
 
                 # Split into top (rows 2-7, direct) and bottom (rows 8-24, frame buf)
                 if cam_ext_rows:
@@ -3453,43 +3558,26 @@ def main():
                 write_mem(FRAME_BUF, bot_screen)
                 write_byte(FRAME_FLAG, 1)
 
+                cmode = state["cam_color"]
+                cols_full, true_rgb = cam_cell_colors(cmode, _dith, cell_rgb, _cam_wlut, _cam_flut, duo)
+                color_top = cols_full[:cam_ext_rows * WIDTH]
+                color_bot = cols_full[cam_ext_rows * WIDTH:]
+
                 # Top rows (2-7): write screen RAM and color RAM every frame.
                 if top_screen:
                     write_mem(_cam_ext_scr, top_screen)
-                    if viz_ffmpeg_proc:
-                        cam_cmode = state["cam_color"]
-                        if cam_cmode == 0:
-                            color_top = bytes(RAINBOW_TAB[i % WIDTH] for i in range(cam_ext_rows * WIDTH))
-                        else:
-                            lut, dflt = (_cam_wlut, 1) if cam_cmode == 1 else (_cam_flut, 8)
-                            color_top = bytes(lut.get(c, dflt) for c in top_screen)
-                        write_mem(_cam_ext_col, color_top)
-                    else:
-                        write_mem(_cam_ext_col, _top_colors(state["cam_color"], top_screen))
+                    write_mem(_cam_ext_col, color_top)
 
-                # Bottom rows color RAM: Python writes directly in blend mode
-                if viz_ffmpeg_proc:
-                    _cmode = state["cam_color"]
-                    if _cmode == 0:
-                        color_bot = bytes(RAINBOW_TAB[i % WIDTH] for i in range(HEIGHT * WIDTH))
-                    else:
-                        _lut, _dflt = (_cam_wlut, 1) if _cmode == 1 else (_cam_flut, 8)
-                        color_bot = bytes(_lut.get(c, _dflt) for c in bot_screen)
+                # Bottom rows color RAM: Python writes it in blend mode and the per-cell modes
+                if viz_ffmpeg_proc or cmode >= 3:
                     write_mem(WAVE_COL_ADDR, color_bot)
 
                 if petscii_queue is not None:
                     # Rows 2-7 screen codes (already computed for C64 write above)
                     sc_top = top_screen if cam_ext_rows else bytes([0x20] * 6 * WIDTH)
                     sc_bot = bot_screen
-                    if viz_ffmpeg_proc:
-                        col_top = bytes(color_top) if cam_ext_rows else bytes([0] * 6 * WIDTH)
-                        col_bot = bytes(color_bot)
-                    else:
-                        cmode = state["cam_color"]
-                        col_top = bytes(_screen_code_color(sc_top[i], cmode, i % WIDTH,
-                                        _cam_wlut, _cam_flut, RAINBOW_TAB) for i in range(len(sc_top)))
-                        col_bot = bytes(_screen_code_color(sc_bot[i], cmode, i % WIDTH,
-                                        _cam_wlut, _cam_flut, RAINBOW_TAB) for i in range(len(sc_bot)))
+                    col_top = color_top if cam_ext_rows else bytes([0] * 6 * WIDTH)
+                    col_bot = color_bot
                     # Ticker simulation: advance at 50Hz / SCROLL_RATE chars per second
                     _tlen = len(_prec_ticker_petscii)
                     _tpos = int((time.time() - _prec_ticker_t0) * 50.0 / SCROLL_RATE) % _tlen
@@ -3498,19 +3586,20 @@ def main():
                     # Assemble all 25 rows: row0 (black) + row1 (ticker) + rows2-7 + rows8-24
                     all_sc  = bytes([0x20] * WIDTH) + ticker_sc  + sc_top  + sc_bot
                     all_col = bytes([0]    * WIDTH) + ticker_col + col_top + col_bot
-                    emit_screen(all_sc, all_col)
+                    ex = cam_record_extra(cmode, duo, all_col, true_rgb, 2 if cam_ext_rows else 8)
+                    emit_screen(all_sc, all_col, **ex)
                     try:
-                        petscii_queue.put_nowait((all_sc, all_col))
+                        petscii_queue.put_nowait((all_sc, all_col, ex))
                     except queue.Full:
                         pass   # drop frame if renderer is behind; main loop must not block
 
                 frame_num += 1
                 if blend_viz_mode and viz_ffmpeg_proc:
-                    cam_ind = ["R","W","F"][state["cam_color"]]
+                    cam_ind = CAM_COLOR_TAGS[state["cam_color"]]
                     viz_ind = ["R","W","F"][state["viz_color"]]
                     ind = f"cam:{cam_ind} viz:{viz_ind}"
                 else:
-                    ind = ["R","W","F"][state["cam_color"]]
+                    ind = CAM_COLOR_TAGS[state["cam_color"]]
                 vfc = viz_frame_count[0] if viz_ffmpeg_proc else -1
                 vsuf = f" viz={vfc:05d}" if vfc >= 0 else ""
                 tsuf = f" top={len(top_raw)}" if cam_ext_rows else ""
@@ -3520,6 +3609,7 @@ def main():
             print("\r\n[*] Interrupted.")
         finally:
             state["quit"] = True
+            cam_screen_colors(0, duo)
             if petscii_queue is not None:
                 petscii_queue.put(None)
                 if petscii_thread is not None:
@@ -3661,8 +3751,9 @@ def main():
         if args.color:      color_mode_init = 0
         elif args.no_color: color_mode_init = 1
         else:
-            ans = input("Color mode? [0=rainbow, 1=white, 2=fire] (default 0): ").strip()
-            color_mode_init = int(ans) if ans in ("0","1","2") else 0
+            ans = input(CAM_COLOR_PROMPT).strip()
+            color_mode_init = int(ans) if ans in ("0","1","2","3","4","5") else 0
+        duo = duo_colors(args, ask=color_mode_init == 5)
 
         src_label = os.path.basename(filepath) if not is_url(filepath) else filepath
         print(f"[*] Viz mode: video  source: {src_label}")
@@ -3763,7 +3854,8 @@ def main():
         if LEDS:
             write_mem(LED_SID, [0] * 0x19)    # SID silent (volume 0), all voices off
 
-        _cflag_map = {0: 2, 1: 1, 2: 3}
+        _cflag_map = CAM_CFLAG
+        cam_screen_colors(color_mode_init, duo)
         if blend_viz_mode:
             write_byte(COLOR_FLAG, 5)
         else:
@@ -3773,7 +3865,7 @@ def main():
         # --- Display dimensions (always full 23 rows for video) ---
         cam_ext_rows   = 6
         cam_height     = HEIGHT + cam_ext_rows   # 23 rows (rows 2-24)
-        cam_frame_size = WIDTH * cam_height      # 920
+        cam_frame_size = WIDTH * cam_height * 3  # 920 cells, RGB
         viz_frame_size = WIDTH * cam_height
 
         _cam_ext_scr = 0x0400 + 2 * WIDTH       # $0450 row 2 screen RAM
@@ -3848,10 +3940,10 @@ def main():
                                     i2 = petscii_queue.get_nowait()
                                     if i2 is None:
                                         if last_item is not None:
-                                            sc, col = last_item
+                                            sc, col, ex = last_item
                                             try:
                                                 petscii_recorder.stdin.write(
-                                                    _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK))
+                                                    _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK, **ex))
                                             except Exception:
                                                 pass
                                         return
@@ -3862,10 +3954,10 @@ def main():
                         except queue.Empty:
                             pass
                     if last_item is not None:
-                        sc, col = last_item
+                        sc, col, ex = last_item
                         try:
                             petscii_recorder.stdin.write(
-                                _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK))
+                                _render_petscii_frame(sc, col, WIDTH, 25, block=_REC_BLOCK, **ex))
                         except Exception:
                             break
                     next_write += interval
@@ -4004,6 +4096,7 @@ def main():
 
         state = {
             "cam_color":     color_mode_init,
+            "cam_modes":     len(CAM_COLOR_NAMES),
             "viz_color":     viz_color_mode_init,
             "color_pending": False,
             "viz_pending":   None,
@@ -4047,6 +4140,7 @@ def main():
 
                 if state["color_pending"]:
                     state["color_pending"] = False
+                    cam_screen_colors(state["cam_color"], duo)
                     if not viz_ffmpeg_proc:
                         write_byte(COLOR_FLAG, _cflag_map[state["cam_color"]])
                         write_mem(_cam_ext_col, _top_colors(state["cam_color"]))
@@ -4130,6 +4224,7 @@ def main():
                 if raw is None:
                     time.sleep(0.010)
                     continue
+                raw, cell_rgb = cam_frame_split(raw, state["cam_color"], duo)
 
                 top_raw = raw[:cam_ext_rows * WIDTH]
                 bot_raw = raw[cam_ext_rows * WIDTH:]
@@ -4153,49 +4248,39 @@ def main():
                 write_byte(FRAME_FLAG, 1)
                 write_mem(_cam_ext_scr, top_screen)
 
-                _cmode = state["cam_color"]
-                if _cmode == 0:
-                    color_top = bytes(RAINBOW_TAB[i % WIDTH] for i in range(cam_ext_rows * WIDTH))
-                    color_bot = bytes(RAINBOW_TAB[i % WIDTH] for i in range(HEIGHT * WIDTH))
-                else:
-                    _lut, _dflt = (_cam_wlut, 1) if _cmode == 1 else (_cam_flut, 8)
-                    color_top = bytes(_lut.get(c, _dflt) for c in top_screen)
-                    color_bot = bytes(_lut.get(c, _dflt) for c in bot_screen)
+                cmode = state["cam_color"]
+                cols_full, true_rgb = cam_cell_colors(cmode, _dith, cell_rgb, _cam_wlut, _cam_flut, duo)
+                color_top = cols_full[:cam_ext_rows * WIDTH]
+                color_bot = cols_full[cam_ext_rows * WIDTH:]
                 write_mem(_cam_ext_col, color_top)
-                if viz_ffmpeg_proc:
+                if viz_ffmpeg_proc or cmode >= 3:
                     write_mem(WAVE_COL_ADDR, color_bot)
 
                 if petscii_queue is not None:
                     sc_top = top_screen
                     sc_bot = bot_screen
-                    if viz_ffmpeg_proc:
-                        col_top = bytes(color_top)
-                        col_bot = bytes(color_bot)
-                    else:
-                        cmode = state["cam_color"]
-                        col_top = bytes(_screen_code_color(sc_top[i], cmode, i % WIDTH,
-                                        _cam_wlut, _cam_flut, RAINBOW_TAB) for i in range(len(sc_top)))
-                        col_bot = bytes(_screen_code_color(sc_bot[i], cmode, i % WIDTH,
-                                        _cam_wlut, _cam_flut, RAINBOW_TAB) for i in range(len(sc_bot)))
+                    col_top = color_top
+                    col_bot = color_bot
                     _tlen = len(_prec_ticker_petscii)
                     _tpos = int((time.time() - _prec_ticker_t0) * 50.0 / SCROLL_RATE) % _tlen
                     ticker_sc  = bytes(_prec_ticker_petscii[(_tpos + i) % _tlen] for i in range(WIDTH))
                     ticker_col = bytes([13] * WIDTH)
                     all_sc  = bytes([0x20] * WIDTH) + ticker_sc  + sc_top  + sc_bot
                     all_col = bytes([0]    * WIDTH) + ticker_col + col_top + col_bot
-                    emit_screen(all_sc, all_col)
+                    ex = cam_record_extra(cmode, duo, all_col, true_rgb, 2)
+                    emit_screen(all_sc, all_col, **ex)
                     try:
-                        petscii_queue.put_nowait((all_sc, all_col))
+                        petscii_queue.put_nowait((all_sc, all_col, ex))
                     except queue.Full:
                         pass
 
                 frame_num += 1
                 if blend_viz_mode and viz_ffmpeg_proc:
-                    vid_ind = ["R","W","F"][state["cam_color"]]
+                    vid_ind = CAM_COLOR_TAGS[state["cam_color"]]
                     viz_ind = ["R","W","F"][state["viz_color"]]
                     ind = f"vid:{vid_ind} viz:{viz_ind}"
                 else:
-                    ind = ["R","W","F"][state["cam_color"]]
+                    ind = CAM_COLOR_TAGS[state["cam_color"]]
                 vfc  = viz_frame_count[0] if viz_ffmpeg_proc else -1
                 vsuf = f" viz={vfc:05d}" if vfc >= 0 else ""
                 show_frame(frame_num, f"[*] Frame {frame_num:05d} [{ind}]{vsuf}")
@@ -4204,6 +4289,7 @@ def main():
             print("\r\n[*] Interrupted.")
         finally:
             state["quit"] = True
+            cam_screen_colors(0, duo)
             if petscii_queue is not None:
                 petscii_queue.put(None)
                 if petscii_thread is not None:
@@ -4674,7 +4760,7 @@ def main():
                 write_mem(BM_FRAME, bkgd_viz_chars(raw, state["cam_color"], _DISP_HEIGHT))
                 write_byte(FRAME_FLAG, 1)
                 frame_num += 1
-                ind = ["R","W","F"][state["cam_color"]]
+                ind = CAM_COLOR_TAGS[state["cam_color"]]
                 show_frame(frame_num, f"[*] Frame {frame_num:05d} [{ind}]{fsuf}")
                 continue
 
@@ -4711,7 +4797,7 @@ def main():
             write_byte(FRAME_FLAG, 1)
 
             frame_num += 1
-            ind  = ["R","W","F"][state["cam_color"]]
+            ind  = CAM_COLOR_TAGS[state["cam_color"]]
             vind = VIZ_LABELS.get(VIZ_MODE, VIZ_MODE)[:3].upper()
             show_frame(frame_num, f"[*] Frame {frame_num:05d} [{ind}|{vind}]{fsuf}")
 

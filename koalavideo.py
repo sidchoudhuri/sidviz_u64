@@ -306,9 +306,10 @@ def _viz_filter(viz, w, h, fps):
     return f + f",fps={fps},format=rgb24"
 
 def frames(video, shape, fps, seconds, palette, dither="bayer", viz=None, viz_audio=None, loop=False,
-           scroller=None):
+           scroller=None, petscii=None):
     """Koala files (10003 bytes each) for the video, one per picture. palette: 16 (r, g, b);
-    scroller: a Scroller drawn into each picture (on a strip of its own, the video makes room)."""
+    scroller: a Scroller drawn into each picture (on a strip of its own, the video makes room);
+    petscii: draw the pictures as PETSCII characters instead (see Petscii)."""
     c0, r0, cols, rows = SHAPES[shape][2]
     w, h = cols * 4, rows * 8                       # Koala pixels (two hires pixels wide)
     tmp = tempfile.mkdtemp(prefix="sidviz_kv_")
@@ -319,34 +320,43 @@ def frames(video, shape, fps, seconds, palette, dither="bayer", viz=None, viz_au
     band = scroller.height if scroller and scroller.strip else 0
     vh = h - band                                   # the video's own height (less a strip)
     y = f"{band}+({vh}-ih)/2" if band and scroller.top else f"({vh}-ih)/2"
+    vw = cols * 8 if petscii else w                 # PETSCII: blend at full size, then a pixel a character
     graph = (f"[0:v]fps={fps},scale={cols * 8}:{vh}:force_original_aspect_ratio=decrease:flags=lanczos,"
-             f"pad={cols * 8}:{h}:(ow-iw)/2:{y},scale={w}:{h}:flags=area,format=rgb24[v]")
+             f"pad={cols * 8}:{h}:(ow-iw)/2:{y},scale={vw}:{h}:flags=area,format=rgb24[v]")
     src, pin = "[v]", 1
     if viz:
         cmd += ["-i", viz_audio or video]
-        graph += f";[1:a]{_viz_filter(viz, w, h, fps)}[z];[v][z]blend=all_mode=lighten[b]"
+        graph += f";[1:a]{_viz_filter(viz, vw, h, fps)}[z];[v][z]blend=all_mode=lighten[b]"
         src, pin = "[b]", 2
-    cmd += ["-i", pal_png, "-filter_complex", graph + f";{src}[{pin}:v]paletteuse=dither={dith}[o]",
-            "-map", "[o]", "-t", f"{seconds:.3f}", "-f", "rawvideo", "-pix_fmt", "pal8", "pipe:1"]
+    if petscii:
+        cmd += ["-filter_complex", graph + f";{src}scale={cols}:{rows}:flags=lanczos,"
+                f"unsharp=5:5:0.5:5:5:0.0,eq=contrast=1.5:gamma=0.9,format=rgb24[o]",
+                "-map", "[o]", "-t", f"{seconds:.3f}", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    else:
+        cmd += ["-i", pal_png, "-filter_complex", graph + f";{src}[{pin}:v]paletteuse=dither={dith}[o]",
+                "-map", "[o]", "-t", f"{seconds:.3f}", "-f", "rawvideo", "-pix_fmt", "pal8", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
     # the C64 colour of each palette entry ffmpeg uses, and how far apart the 16 colours are
     lookup = {tuple(c): i for i, c in enumerate(palette)}
     dist = [[sum((a - b) ** 2 for a, b in zip(palette[i], palette[j])) for j in range(16)] for i in range(16)]
-    fsize = w * h + 1024
+    fsize = cols * rows * 3 if petscii else w * h + 1024
     i = 0
     try:
         while True:
             buf = p.stdout.read(fsize)
             if len(buf) < fsize:
                 break
-            pal = buf[w * h:]
-            remap = bytes(lookup.get((pal[4 * i + 2], pal[4 * i + 1], pal[4 * i]), 0) for i in range(256))
-            q, must = buf[:w * h].translate(remap), None
+            if petscii:
+                q, must = petscii.draw(buf, cols, rows), None
+            else:
+                pal = buf[w * h:]
+                remap = bytes(lookup.get((pal[4 * i + 2], pal[4 * i + 1], pal[4 * i]), 0) for i in range(256))
+                q, must = buf[:w * h].translate(remap), None
             if scroller and scroller.lines:
                 q = bytearray(q)
                 must = scroller.draw(q, w, h, i)
             i += 1
-            yield _koala(bytes(q), w, c0, r0, cols, rows, dist, must)
+            yield _koala(bytes(q), w, c0, r0, cols, rows, dist, must, petscii.bg if petscii else None)
     finally:
         p.stdout.close(); p.wait()
         try:
@@ -354,11 +364,55 @@ def frames(video, shape, fps, seconds, palette, dither="bayer", viz=None, viz_au
         except OSError:
             pass
 
-def _koala(q, w, c0, r0, cols, rows, dist, must=None):
+class Petscii:
+    """PETSCII pictures: each frame (a pixel a character, RGB) becomes characters and their
+    colours, drawn into a Koala picture's pixels. Koala pixels are two wide, so a character is
+    halved: it is moved a pixel right when that lines its strokes up with the pairs (C64
+    strokes are two pixels wide, often on odd pixels), then each pair becomes one pixel: both
+    lit -> lit, one lit -> lit on alternate rows (so a checkerboard stays half lit).
+    cells(rgb, cols, rows) -> (screen codes, C64 colours); glyph(code) -> the character's
+    8 bytes; bg: the background colour."""
+    def __init__(self, cells, glyph, bg=0):
+        self.cells, self.glyph, self.bg = cells, glyph, bg
+        self._halves = {}
+
+    def half(self, code):
+        """A character as 8 rows of 4 Koala pixels (True = lit)."""
+        got = self._halves.get(code)
+        if got is None:
+            g = bytes(self.glyph(code))[:8].ljust(8, b"\0")
+            split = lambda b: sum(1 for k in range(4) if (b >> (6 - 2 * k) & 3) in (1, 2))
+            shift = 1 if sum(split(b >> 1) for b in g) < sum(split(b) for b in g) else 0
+            got = []
+            for r, b in enumerate(g):
+                b >>= shift
+                got.append(tuple((b >> (6 - 2 * k) & 3) == 3 or
+                                 ((b >> (6 - 2 * k) & 3) != 0 and (r + k) & 1 == 0) for k in range(4)))
+            got = self._halves[code] = got
+        return got
+
+    def draw(self, rgb, cols, rows):
+        codes, colors = self.cells(rgb, cols, rows)
+        w, bg = cols * 4, self.bg
+        q = bytearray([bg]) * (w * rows * 8)
+        for cy in range(rows):
+            for cx in range(cols):
+                n = cy * cols + cx
+                fg = colors[n]
+                for r, row in enumerate(self.half(codes[n])):
+                    o = (cy * 8 + r) * w + cx * 4
+                    for k in range(4):
+                        if row[k]:
+                            q[o + k] = fg
+        return bytes(q)
+
+def _koala(q, w, c0, r0, cols, rows, dist, must=None, bg=None):
     """One frame of C64 colour indexes (w x rows*8) -> a Koala file, placed at the shape's cells.
-    must: for some cells, colours they keep before the most used (a scroller's)."""
-    counts = [q.count(c) for c in range(16)]
-    bg = max(range(16), key=counts.__getitem__)
+    must: for some cells, colours they keep before the most used (a scroller's);
+    bg: the background colour (else the most used)."""
+    if bg is None:
+        counts = [q.count(c) for c in range(16)]
+        bg = max(range(16), key=counts.__getitem__)
     kla = bytearray(10003)
     kla[0], kla[1] = 0x00, 0x60
     kla[10002] = bg

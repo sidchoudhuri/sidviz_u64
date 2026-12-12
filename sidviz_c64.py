@@ -332,6 +332,11 @@ def parse_args():
                    help="REU video: C64 frames a picture (4 = 12.5 fps; 2 = 25 fps, 2.35:1 only)")
     p.add_argument("--reu-sound",    choices=["6581", "8580", "ua", "none"], help="REU video: SID model, Ultimate Audio, or none")
     p.add_argument("--reu-dither",   choices=["bayer", "none", "diffusion"], help="REU video: dithering")
+    p.add_argument("--reu-picture",  choices=["koala", "petscii"],
+                   help="REU video: Koala pictures in the video's colours, or PETSCII characters")
+    p.add_argument("--reu-color",    type=int, choices=range(6), metavar="0-5",
+                   help="REU PETSCII: 0=rainbow 1=white 2=fire 3=original 4=C64 colours 5=two colours "
+                        "(--duo-bg/--duo-fg)")
     p.add_argument("--reu-viz",      choices=["showwaves", "showfreqs", "avectorscope", "showspectrum", "ahistogram"],
                    help="REU video: blend an audio visualizer into the picture")
     p.add_argument("--reu-text",     action="append", metavar="TEXT",
@@ -1257,6 +1262,24 @@ def _reu_ask(prompt, options, default, flag=None):
     ans = input(prompt).strip()
     return options.get(ans, default)
 
+def reu_petscii(cmode, duo):
+    """PETSCII pictures for a Koalavideo REU, in a camera/video colour mode (koalavideo.Petscii).
+    Original can only be the nearest C64 colour there: a Koala picture has the 16."""
+    import koalavideo as kv
+    wlut, flut = _build_color_luts(CHARS_CAMERA_DEF)
+    def cells(rgb, cols, rows):
+        luma, rgb = cam_frame_split(rgb, cmode, duo)
+        codes = dither_frame(luma, cols, rows)
+        if cmode == 0:
+            return codes, bytes(RAINBOW_TAB[i % cols * len(RAINBOW_TAB) // cols] for i in range(cols * rows))
+        cols_, _ = cam_cell_colors(cmode, codes, rgb, wlut, flut, duo)
+        return codes, cols_
+    def glyph(code):
+        if _C64_CHARGEN is not None:
+            return _C64_CHARGEN[code * 8:code * 8 + 8]
+        return _C64_CHAR_FALLBACK.get(code, b"\x00" * 8)
+    return kv.Petscii(cells, glyph, duo[0] if cmode == 5 else 0)
+
 def save_reu(args):
     """--save-reu: a video file or link (with --replace-audio, a visualizer blended in) as a Koalavideo REU."""
     import koalavideo as kv
@@ -1327,10 +1350,25 @@ def save_reu(args):
                              {"0": "6581", "1": "8580", "2": "ua", "3": "none"}, "6581", args.reu_sound)
         else:
             print("[*] No sound in the source: a silent video.")
-        pal = _reu_ask("Palette? [0=PALette, 1=Colodore, 2=Pepto, 3=DeeKay] (default 0): ",
-                       {"0": "palette", "1": "colodore", "2": "pepto", "3": "deekay"}, "palette", args.bkgd_palette)
-        dither = _reu_ask("Dither? [0=ordered (Bayer), 1=none, 2=error diffusion] (default 0): ",
-                          {"0": "bayer", "1": "none", "2": "diffusion"}, "bayer", args.reu_dither)
+        picture = _reu_ask("Pictures? [0=Koala (the video's colours), 1=PETSCII characters] (default 0): ",
+                           {"0": "koala", "1": "petscii"}, "koala", args.reu_picture)
+        petscii, border, pal, dither = None, 0, "palette", "bayer"
+        if picture == "petscii":
+            cmode = args.reu_color
+            if cmode is None:
+                a = input(CAM_COLOR_PROMPT).strip()
+                cmode = int(a) if a in ("0", "1", "2", "3", "4", "5") else 0
+            duo = duo_colors(args, ask=cmode == 5)
+            petscii = reu_petscii(cmode, duo)
+            border = duo[1] if cmode == 5 else 0
+            print(f"[*] PETSCII pictures, {CAM_COLOR_NAMES[cmode]}"
+                  + (f" ({duo[1]} on {duo[0]})" if cmode == 5 else "")
+                  + (": a Koala picture has the 16 C64 colours, so the nearest of those" if cmode == 3 else ""))
+        else:
+            pal = _reu_ask("Palette? [0=PALette, 1=Colodore, 2=Pepto, 3=DeeKay] (default 0): ",
+                           {"0": "palette", "1": "colodore", "2": "pepto", "3": "deekay"}, "palette", args.bkgd_palette)
+            dither = _reu_ask("Dither? [0=ordered (Bayer), 1=none, 2=error diffusion] (default 0): ",
+                              {"0": "bayer", "1": "none", "2": "diffusion"}, "bayer", args.reu_dither)
         viz = None
         if has_sound:
             viz = _reu_ask("Blend an audio visualizer into the picture? [0=none, 1=waveform, 2=spectrum, "
@@ -1375,10 +1413,10 @@ def save_reu(args):
             print(f"[*] 16 MB holds {nmax / fps:.0f} s at this shape and speed: the first {n / fps:.0f} s go in")
         secs = n / fps
         print(f"[*] Koalavideo: {kv.SHAPES[shape][0]}, {kv.SPEEDS[speed]}, sound {model}, "
-              f"{n} pictures ({secs:.1f} s)")
+              f"{n} pictures ({secs:.1f} s)" + (", PETSCII" if petscii else ""))
         klas, t0 = [], time.time()
         for k in kv.frames(src, shape, fps, secs, BKGD_PALETTES[pal], dither, viz, audio, loop=bool(ra),
-                           scroller=scroller):
+                           scroller=scroller, petscii=petscii):
             klas.append(k)
             if len(klas) % 25 == 0 or len(klas) == n:
                 print(f"\r[*] Pictures: {len(klas)} / {n}", end="", flush=True)
@@ -1389,7 +1427,7 @@ def save_reu(args):
         if not klas:
             print("[!] ffmpeg gave no pictures"); return False
         samples = kv.sound(audio, len(klas) / fps) if sound_on else None
-        reu, used = kv.build(klas, shape, speed, samples, model, info=info)
+        reu, used = kv.build(klas, shape, speed, samples, model, border=border, info=info)
         out = os.path.expanduser(args.save_reu)
         open(out, "wb").write(reu)
         print(f"[*] Saved {out}  ({used // 1024} KB of 16 MB used)")

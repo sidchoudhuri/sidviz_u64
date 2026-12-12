@@ -123,6 +123,17 @@ _C64_CHAR_FALLBACK: dict = {
     63: b'\x3c\x66\x06\x1c\x18\x00\x18\x00',  # ?
     64: b'\xff\xff\xff\xff\xff\xff\xff\xff',   # screen code 64 (dense graphic block)
    102: b'\xcc\xcc\x33\x33\xcc\xcc\x33\x33',  # screen code 102 (2×2 checker ▒)
+    # Reversed (inverted) chars for high-brightness PETSCII dithering
+   160: b'\xff\xff\xff\xff\xff\xff\xff\xff',  # rev space (solid block) 64 bits
+   163: b'\x99\x99\x00\x99\x00\x99\x99\xff',  # rev #   28 bits
+   165: b'\x9d\x99\xf3\xe7\xcf\x99\xb9\xff',  # rev %   44 bits
+   170: b'\xff\x99\xc3\x00\xc3\x99\xff\xff',  # rev *   40 bits
+   171: b'\xff\xe7\xe7\x81\xe7\xe7\xff\xff',  # rev +   50 bits
+   172: b'\xff\xff\xff\xff\xff\xe7\xe7\xcf',  # rev ,   58 bits
+   173: b'\xff\xff\xff\x81\xff\xff\xff\xff',  # rev -   58 bits
+   174: b'\xff\xff\xff\xff\xff\xff\xe7\xff',  # rev .   62 bits
+   186: b'\xff\xe7\xe7\xff\xe7\xe7\xff\xff',  # rev :   56 bits
+   189: b'\xff\xff\x81\xff\x81\xff\xff\xff',  # rev =   52 bits
     # A-Z (screen codes 1-26)
      1: b'\x3c\x66\x66\x7e\x66\x66\x66\x00',  # A
      2: b'\x7c\x66\x66\x7c\x66\x66\x7c\x00',  # B
@@ -204,17 +215,28 @@ CHARS_HIST_DEF = [          # ahistogram (least → most dense)
     (42,  15,   8),         # *          light gray  orange
     (35,   1,   2),         # #          white       red
 ]
-CHARS_CAMERA_DEF = [        # camera — 10 density levels for photo-like detail
-    (32,   0,   0),         # space      black       black
-    (46,  11,   9),         # .          dark gray   brown
-    (45,  11,   9),         # -          dark gray   brown
-    (58,  12,  10),         # :          med gray    light red
-    (43,  15,   8),         # +          light gray  orange
-    (61,  15,   8),         # =          light gray  orange
-    (42,   1,   2),         # *          white       red
-    (37,   1,   2),         # %          white       red
-    (35,   1,   2),         # #          white       red
-    (160,  1,   2),         # █ solid    white       red
+CHARS_CAMERA_DEF = [        # camera — 21 density levels (0–100%)
+    (32,   0,   0),         # space   0 bits    0%   black        black
+    (46,  11,   9),         # .       2 bits    3%   dark gray    brown
+    (45,  11,   9),         # -       6 bits    9%   dark gray    brown
+    (58,  12,  10),         # :       8 bits   12%   med gray     light red
+    (61,  12,  10),         # =      12 bits   19%   med gray     light red
+    (43,  15,   2),         # +      14 bits   22%   light gray   red
+    (37,  15,   2),         # %      20 bits   31%   light gray   red
+    (42,   1,   8),         # *      24 bits   37%   white        orange
+    (163,  1,   8),         # rev#   28 bits   44%   white        orange
+    (1,    1,   8),         # A      30 bits   47%   white        orange
+    (102,  1,   7),         # ▒      32 bits   50%   white        yellow
+    (23,   1,   7),         # W      34 bits   53%   white        yellow
+    (35,   1,   7),         # #      36 bits   56%   white        yellow
+    (170,  1,   1),         # rev*   40 bits   62%   white        white
+    (165,  1,   1),         # rev%   44 bits   69%   white        white
+    (171,  1,   1),         # rev+   50 bits   78%   white        white
+    (189,  1,   1),         # rev=   52 bits   81%   white        white
+    (186,  1,   1),         # rev:   56 bits   88%   white        white
+    (173,  1,   1),         # rev-   58 bits   91%   white        white
+    (174,  1,   1),         # rev.   62 bits   97%   white        white
+    (160,  1,   1),         # █      64 bits  100%   white        white
 ]
 CHARS      = [t[0] for t in CHARS_DEF]
 CHARS_FREQ = [t[0] for t in CHARS_FREQ_DEF]
@@ -1119,8 +1141,10 @@ def start_ffmpeg_camera(device="0", height=HEIGHT):
     # Old formula crop=iw:iw*H/W fails when H/W > source AR (e.g. 40:23 with 16:9
     # source: 1920*23/40=1104 > 1080).  min() picks the axis that needs cropping.
     vf = (f"crop=min(iw\\,ih*{WIDTH}/{height}):min(ih\\,iw*{height}/{WIDTH}),"
-          f"scale={WIDTH}:{height},"
-          f"eq=contrast=1.3")
+          f"scale={WIDTH}:{height}:flags=lanczos,"
+          f"unsharp=5:5:0.5:5:5:0.0,"
+          f"eq=contrast=1.5:gamma=0.9,"
+          f"format=gray")
     cmd = (["ffmpeg", "-loglevel", "error"] + input_flags +
            ["-vf", vf,
             "-f", "rawvideo", "-pix_fmt", "gray", "-r", str(FPS), "pipe:1"])
@@ -1140,7 +1164,9 @@ def start_ffmpeg_camera(device="0", height=HEIGHT):
 def start_ffmpeg_video_frames(source, height=HEIGHT):
     """Extract grayscale video frames from a file at target FPS."""
     vf = (f"fps={FPS},scale={WIDTH}:{height}:flags=lanczos,"
-          f"eq=contrast=1.3,format=gray")
+          f"unsharp=5:5:0.5:5:5:0.0,"
+          f"eq=contrast=1.5:gamma=0.9,"
+          f"format=gray")
     # -re: pace output to real-time so the pipe doesn't overflow and ffmpeg
     # doesn't race through the whole file before the main loop can consume frames.
     cmd = ["ffmpeg", "-loglevel", "quiet", "-re", "-i", source,
@@ -1156,7 +1182,9 @@ def start_yt_video_frames(url, height=HEIGHT):
          "-q", "--no-playlist"] + _YTDLP_COOKIE_ARGS + [url],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     vf = (f"fps={FPS},scale={WIDTH}:{height}:flags=lanczos,"
-          f"eq=contrast=1.3,format=gray")
+          f"unsharp=5:5:0.5:5:5:0.0,"
+          f"eq=contrast=1.5:gamma=0.9,"
+          f"format=gray")
     # -re: read input at native speed — yt-dlp delivers compressed video faster
     # than real-time; without it ffmpeg races through all frames at once.
     cmd = ["ffmpeg", "-loglevel", "quiet", "-re", "-i", "pipe:0",
@@ -1504,6 +1532,48 @@ def make_keypress_listener(state):
 
 def pixel_to_char(val, chars=CHARS):
     return chars[val * (len(chars) - 1) // 255]
+
+# Precomputed (screen_code, brightness) sorted by brightness for dithering.
+# Brightness = bits_set / 64 * 255, rounded.
+_CAM_CHARS_SORTED = [
+    (32,   0), (46,   8), (45,  24), (58,  32), (61,  48),
+    (43,  56), (37,  80), (42,  96), (163,112), (1,  120),
+    (102,128), (23, 136), (35, 143), (170,159), (165,175),
+    (171,199), (189,207), (186,223), (173,231), (174,247), (160,255),
+]
+# 256-entry lookup: pixel value → (screen_code, quantized_brightness)
+_CAM_QUANT = [min(_CAM_CHARS_SORTED, key=lambda cb, v=v: abs(cb[1] - v))
+              for v in range(256)]
+
+def dither_frame(raw, width, height):
+    """Floyd-Steinberg dither a grayscale frame to PETSCII screen codes."""
+    buf = bytearray(raw)
+    out = bytearray(width * height)
+    quant = _CAM_QUANT
+    for y in range(height):
+        base = y * width
+        for x in range(width):
+            i = base + x
+            v = buf[i]
+            code, brt = quant[v]
+            out[i] = code
+            err = v - brt
+            if err:
+                if x + 1 < width:
+                    nb = i + 1
+                    nv = buf[nb] + (err * 7 >> 4)
+                    buf[nb] = nv if 0 <= nv <= 255 else (0 if nv < 0 else 255)
+                if y + 1 < height:
+                    nb = i + width
+                    if x > 0:
+                        nv = buf[nb - 1] + (err * 3 >> 4)
+                        buf[nb - 1] = nv if 0 <= nv <= 255 else (0 if nv < 0 else 255)
+                    nv = buf[nb] + (err * 5 >> 4)
+                    buf[nb] = nv if 0 <= nv <= 255 else (0 if nv < 0 else 255)
+                    if x + 1 < width:
+                        nv = buf[nb + 1] + (err >> 4)
+                        buf[nb + 1] = nv if 0 <= nv <= 255 else (0 if nv < 0 else 255)
+    return bytes(out)
 
 def _build_color_luts(chars_def):
     return (
@@ -3319,50 +3389,43 @@ def main():
                     blended_top = bytes(max(c, v) for c, v in zip(top_raw, vz_top)) if top_raw else b""
                     blended_bot = bytes(max(c, v) for c, v in zip(bot_raw, vz_bot))
 
-                    # Per-pixel color: camera color when cam wins, viz color when viz wins
-                    cam_cmode = state["cam_color"]
-                    viz_cmode = state["viz_color"]
-                    if cam_ext_rows:
-                        color_top = bytearray(cam_ext_rows * WIDTH)
-                        for i in range(cam_ext_rows * WIDTH):
-                            col_x = i % WIDTH
-                            cp, vp = top_raw[i], vz_top[i]
-                            if cp >= vp:
-                                color_top[i] = _pixel_color(cp, CHARS_CAMERA, cam_cmode, col_x,
-                                                            _cam_wlut, _cam_flut, RAINBOW_TAB)
-                            else:
-                                color_top[i] = _pixel_color(vp, _viz_chars, viz_cmode, col_x,
-                                                            _viz_wlut, _viz_flut, RAINBOW_TAB)
-                    color_bot = bytearray(HEIGHT * WIDTH)
-                    for i in range(HEIGHT * WIDTH):
-                        col_x = i % WIDTH
-                        cp, vp = bot_raw[i], vz_bot[i]
-                        if cp >= vp:
-                            color_bot[i] = _pixel_color(cp, CHARS_CAMERA, cam_cmode, col_x,
-                                                        _cam_wlut, _cam_flut, RAINBOW_TAB)
-                        else:
-                            color_bot[i] = _pixel_color(vp, _viz_chars, viz_cmode, col_x,
-                                                        _viz_wlut, _viz_flut, RAINBOW_TAB)
                 else:
                     blended_top = top_raw
                     blended_bot = bot_raw
 
+                # Dither full frame as one piece so error propagates across row boundaries
+                _full = (blended_top if cam_ext_rows else b"") + blended_bot
+                _h    = cam_height if cam_ext_rows else HEIGHT
+                _dith = dither_frame(_full, WIDTH, _h)
+                top_screen = _dith[:cam_ext_rows * WIDTH] if cam_ext_rows else b""
+                bot_screen  = _dith[cam_ext_rows * WIDTH:] if cam_ext_rows else _dith
+
                 # Bottom rows (8-24): write screen chars via frame buffer path
-                bot_screen = bytes(pixel_to_char(p, CHARS_CAMERA) for p in blended_bot)
                 write_mem(FRAME_BUF, bot_screen)
                 write_byte(FRAME_FLAG, 1)
 
                 # Top rows (2-7): write screen RAM and color RAM every frame.
-                if blended_top:
-                    top_screen = bytes(pixel_to_char(p, CHARS_CAMERA) for p in blended_top)
+                if top_screen:
                     write_mem(_cam_ext_scr, top_screen)
                     if viz_ffmpeg_proc:
+                        cam_cmode = state["cam_color"]
+                        if cam_cmode == 0:
+                            color_top = bytes(RAINBOW_TAB[i % WIDTH] for i in range(cam_ext_rows * WIDTH))
+                        else:
+                            lut, dflt = (_cam_wlut, 1) if cam_cmode == 1 else (_cam_flut, 8)
+                            color_top = bytes(lut.get(c, dflt) for c in top_screen)
                         write_mem(_cam_ext_col, color_top)
                     else:
                         write_mem(_cam_ext_col, _top_colors(state["cam_color"], top_screen))
 
                 # Bottom rows color RAM: Python writes directly in blend mode
                 if viz_ffmpeg_proc:
+                    _cmode = state["cam_color"]
+                    if _cmode == 0:
+                        color_bot = bytes(RAINBOW_TAB[i % WIDTH] for i in range(HEIGHT * WIDTH))
+                    else:
+                        _lut, _dflt = (_cam_wlut, 1) if _cmode == 1 else (_cam_flut, 8)
+                        color_bot = bytes(_lut.get(c, _dflt) for c in bot_screen)
                     write_mem(WAVE_COL_ADDR, color_bot)
 
                 if petscii_queue is not None:
@@ -4026,43 +4089,30 @@ def main():
                         vz_bot = last_viz_frame[cam_ext_rows * WIDTH:]
                     blended_top = bytes(max(c, v) for c, v in zip(top_raw, vz_top))
                     blended_bot = bytes(max(c, v) for c, v in zip(bot_raw, vz_bot))
-                    cam_cmode = state["cam_color"]
-                    viz_cmode = state["viz_color"]
-                    color_top = bytearray(cam_ext_rows * WIDTH)
-                    for i in range(cam_ext_rows * WIDTH):
-                        col_x = i % WIDTH
-                        cp, vp = top_raw[i], vz_top[i]
-                        if cp >= vp:
-                            color_top[i] = _pixel_color(cp, CHARS_CAMERA, cam_cmode, col_x,
-                                                        _cam_wlut, _cam_flut, RAINBOW_TAB)
-                        else:
-                            color_top[i] = _pixel_color(vp, _viz_chars, viz_cmode, col_x,
-                                                        _viz_wlut, _viz_flut, RAINBOW_TAB)
-                    color_bot = bytearray(HEIGHT * WIDTH)
-                    for i in range(HEIGHT * WIDTH):
-                        col_x = i % WIDTH
-                        cp, vp = bot_raw[i], vz_bot[i]
-                        if cp >= vp:
-                            color_bot[i] = _pixel_color(cp, CHARS_CAMERA, cam_cmode, col_x,
-                                                        _cam_wlut, _cam_flut, RAINBOW_TAB)
-                        else:
-                            color_bot[i] = _pixel_color(vp, _viz_chars, viz_cmode, col_x,
-                                                        _viz_wlut, _viz_flut, RAINBOW_TAB)
                 else:
                     blended_top = top_raw
                     blended_bot = bot_raw
 
-                bot_screen = bytes(pixel_to_char(p, CHARS_CAMERA) for p in blended_bot)
+                _full = blended_top + blended_bot
+                _dith = dither_frame(_full, WIDTH, cam_height)
+                top_screen = _dith[:cam_ext_rows * WIDTH]
+                bot_screen  = _dith[cam_ext_rows * WIDTH:]
+
                 write_mem(FRAME_BUF, bot_screen)
                 write_byte(FRAME_FLAG, 1)
-
-                top_screen = bytes(pixel_to_char(p, CHARS_CAMERA) for p in blended_top)
                 write_mem(_cam_ext_scr, top_screen)
-                if viz_ffmpeg_proc:
-                    write_mem(_cam_ext_col, color_top)
-                    write_mem(WAVE_COL_ADDR, color_bot)
+
+                _cmode = state["cam_color"]
+                if _cmode == 0:
+                    color_top = bytes(RAINBOW_TAB[i % WIDTH] for i in range(cam_ext_rows * WIDTH))
+                    color_bot = bytes(RAINBOW_TAB[i % WIDTH] for i in range(HEIGHT * WIDTH))
                 else:
-                    write_mem(_cam_ext_col, _top_colors(state["cam_color"], top_screen))
+                    _lut, _dflt = (_cam_wlut, 1) if _cmode == 1 else (_cam_flut, 8)
+                    color_top = bytes(_lut.get(c, _dflt) for c in top_screen)
+                    color_bot = bytes(_lut.get(c, _dflt) for c in bot_screen)
+                write_mem(_cam_ext_col, color_top)
+                if viz_ffmpeg_proc:
+                    write_mem(WAVE_COL_ADDR, color_bot)
 
                 if petscii_queue is not None:
                     sc_top = top_screen
